@@ -14,6 +14,8 @@ standalone page (`index.html`) with its home-page thumbnail (`thumbnail.jpg`, 80
 | `earth/reference.png` | Reference photo for the Earth's framing and lighting |
 | [`jupiter/opus55/`](jupiter/opus55/) | Jupiter, with its atmosphere simulated in real time |
 | `jupiter/reference.png` | Reference photo for Jupiter's colors and lighting (Voyager 1, NASA) |
+| [`saturn/opus55/`](saturn/opus55/) | Saturn, its rings and moons |
+| `saturn/reference.png` | Reference photo for Saturn's framing, colors and lighting (Voyager 2, NASA) |
 
 To add an experiment or a version: create a folder with its `index.html` and `thumbnail.jpg`,
 then add a card to the root `index.html`, in the experiment's section (one section per
@@ -122,6 +124,40 @@ Procedural: no textures, a single file.
   - `?t=120`: start 120 s further into the rotation;
   - `?grain=0`: no grain (`?grain=2`: twice as strong).
 
+## Saturn (`saturn/opus55/`)
+
+Saturn, its rings and five of its moons, rendered in real time with WebGL2. Procedural: no
+textures, a single file. Framing and lighting follow the Voyager 2 photo (`saturn/reference.png`).
+
+- **Rings**: built from their measured radial structure: the dark C ring with its plateaus and
+  ringlets, the bright, opaque B ring, the Cassini division and its gaps, the A ring with the
+  Encke and Keeler gaps and its density waves (~4 km per texel). Light is computed from the
+  optical depth: sunlit face (single scattering), or light diffusing through the rings when
+  seen from the other side (the B ring then turns dark and the C ring and Cassini division
+  glow). Mipmaps average the transmittance, so gaps thinner than a pixel stay see-through.
+- **F ring**: narrow, eccentric and clumpy, with fainter strands, its clumps orbiting at their
+  own speed; its dust glows when backlit.
+- **Spokes**: dusty radial smudges over the B ring, born on the side where the particles leave
+  the planet's shadow, then sheared by Keplerian rotation.
+- **Shadows**: the rings' shadow on the planet (through each ring's own optical depth), the
+  planet's shadow on the rings, the moons' shadows on the planet and on the rings, and moon
+  eclipses.
+- **Moons**: Mimas, Enceladus, Tethys, Dione and Rhea at their true distances and sizes,
+  orbiting at their own periods; Tethys, Dione and Rhea start where they are in the photo.
+- **Atmosphere**: the same GPU simulation as Jupiter (advection by zonal jets plus the curl of
+  a streamfunction), with Saturn's winds (a very broad, fast equatorial jet), muted bands with
+  many fine stripes, a few ovals and short-lived spots, the wavy "ribbon" jet at 47°N and the
+  hexagon around the north pole, fixed in the planet's frame.
+- **Rendering**: oblate planet (9.8 % flattening), Minnaert limb darkening, thick haze towards
+  the limb and the poles, light from the rings on the night side, haze glowing along the limb
+  when backlit, ACES tone mapping and photographic grain.
+- **Interaction**: drag to turn around the planet (above the rings, below them, or behind the
+  planet towards the Sun), scroll or pinch to zoom, double-click for full screen. The view is
+  rolled so that the rings follow the screen's diagonal, as in the photo. The planet turns once
+  every ~10.5 minutes (10 h 33 min, an hour per minute).
+- **URL parameters**: the same as for Jupiter (`?speed`, `?flow`, `?sim`, `?warm`, `?q`, `?t`,
+  `?grain`).
+
 ## Publishing on GitHub Pages
 
 1. Push the repository to GitHub (`master` branch):
@@ -143,6 +179,7 @@ Procedural: no textures, a single file.
    https://sebsebseb1982.github.io/space/black-hole/qwen4/
    https://sebsebseb1982.github.io/space/earth/opus55/
    https://sebsebseb1982.github.io/space/jupiter/opus55/
+   https://sebsebseb1982.github.io/space/saturn/opus55/
    ```
 
 The `.nojekyll` file disables Jekyll processing, so the files are served as is.

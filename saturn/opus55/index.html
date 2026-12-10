@@ -1,0 +1,1396 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Saturn</title>
+<meta name="description" content="Saturn, its rings and moons, with the atmosphere simulated on the GPU and rendered in real time with WebGL2.">
+<meta name="theme-color" content="#000000">
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  canvas { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; cursor: grab; }
+  canvas.drag { cursor: grabbing; }
+  #msg {
+    position: fixed; inset: 0; display: grid; place-items: center; padding: 2rem;
+    color: #eadbc4; font: 16px/1.5 system-ui, sans-serif; text-align: center;
+  }
+  #msg[hidden], #loading[hidden] { display: none; }
+  #loading {
+    position: fixed; left: 0; right: 0; bottom: 2rem; text-align: center;
+    color: rgba(235, 220, 195, 0.55); font: 14px/1.4 system-ui, sans-serif; letter-spacing: 0.05em;
+  }
+  #hint {
+    position: fixed; right: 0.6rem; bottom: 0.4rem; color: rgba(255, 255, 255, 0.28);
+    font: 10px/1.3 system-ui, sans-serif; pointer-events: none;
+  }
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+<div id="loading">Simulating Saturn's atmosphere…</div>
+<div id="hint">Drag to turn · scroll or pinch to zoom · double-click for full screen</div>
+<div id="msg" hidden>Your browser does not support WebGL2 with float render targets,<br>which is required to simulate Saturn.</div>
+
+<script>
+(() => {
+'use strict';
+
+// ---------------------------------------------------------------------------
+// Parameters
+//   ?speed=2     everything turns twice as fast (planet: one turn in ~10.5 min by default)
+//   ?flow=2      the atmosphere (jets, storms, eddies) evolves twice as fast
+//   ?q=0.5       force the render resolution (adaptive otherwise)
+//   ?sim=1024    simulation grid width (4096 on large screens, 2048 otherwise)
+//   ?warm=600    seconds of atmosphere simulated before the first image
+//   ?t=120       start 120 s further on (rotation, moons, ring features)
+//   ?grain=0     no photographic grain (?grain=2: twice as strong)
+// ---------------------------------------------------------------------------
+const params = new URLSearchParams(location.search);
+const num = (k, d) => { const v = parseFloat(params.get(k)); return Number.isFinite(v) ? v : d; };
+const forcedQ = parseFloat(params.get('q'));
+const SPEED = num('speed', 1);
+const FLOW = Math.max(0, num('flow', 1));
+const T_OFFSET = num('t', 0);
+const GRAIN = Math.max(0, num('grain', 1));
+const WARM = Math.max(0, num('warm', 600));
+const ROT_PERIOD = 633.6;        // s per turn: Saturn's 10 h 33 min, with one hour played in one minute
+const HOUR = 60;                 // s per hour of Saturn time (moons, ring particles)
+const EXPOSURE = 0.68;
+
+const canvas = document.getElementById('gl');
+const gl = canvas.getContext('webgl2', {
+  antialias: false, alpha: false, depth: false, stencil: false,
+  premultipliedAlpha: false, powerPreference: 'high-performance'
+});
+function fail(text) {
+  const m = document.getElementById('msg');
+  if (text) m.textContent = text;
+  m.hidden = false;
+  document.getElementById('loading').hidden = true;
+}
+if (!gl || !gl.getExtension('EXT_color_buffer_float')) { fail(); return; }
+gl.getExtension('OES_texture_float_linear');
+
+// ---------------------------------------------------------------------------
+// The planet, as profiles against latitude (deg): band colors, jets, turbulence
+// ---------------------------------------------------------------------------
+// Band colors (sRGB, after the Voyager 2 photo in ../reference.png) and cloud height
+// (1: high bright clouds, 0: deep, darker ones). Saturn's bands are muted by a thick haze.
+const BANDS = [
+  [-90, '#7e7267', 0.25], [-86, '#8c7d6f', 0.3], [-80, '#a08e7c', 0.35], [-73, '#b19d88', 0.45],
+  [-67, '#bea893', 0.5], [-62, '#b29c86', 0.45], [-57, '#c2ac95', 0.55], [-51, '#c8b199', 0.55],
+  [-46.5, '#b9a189', 0.45], [-42, '#cfb79c', 0.6], [-37, '#d7bfa2', 0.65], [-33.5, '#c8ac8d', 0.5],
+  [-28, '#d6bb9b', 0.6], [-22, '#cdaf8e', 0.5], [-17, '#c6a584', 0.45], [-11.5, '#dcc19f', 0.65],
+  [-6, '#e9d2b1', 0.8], [0, '#eed9b9', 0.85], [6, '#ead2b0', 0.8],                     // equatorial zone
+  [10.5, '#dbbf9d', 0.65], [14.5, '#cba986', 0.45], [19.5, '#c4a281', 0.4],            // north equatorial belt
+  [23.5, '#d6ba99', 0.6], [28, '#dcc4a6', 0.65], [32.5, '#cab092', 0.5], [36.5, '#d3bc9f', 0.6],
+  [40.5, '#c6ae92', 0.5], [44, '#d1bca2', 0.6], [46.4, '#d9c5ac', 0.65],               // the "ribbon": light
+  [47.6, '#bea891', 0.45], [52, '#c4af98', 0.5], [57, '#b3a08b', 0.45], [61.5, '#bba995', 0.5],   // dark
+  [66, '#a89e92', 0.45], [71.5, '#a09a92', 0.4], [75.2, '#9b9790', 0.4],
+  [76.6, '#77777d', 0.25], [78.2, '#9b9b99', 0.45],                                        // the hexagon's jet
+  [84, '#8a8a8b', 0.35], [88, '#818184', 0.3], [90, '#6c6c70', 0.2]
+];
+// Zonal winds (relative units: 1 ≈ 0.004 rad/s, much faster than the real ones relative to the
+// rotation, so that the clouds visibly flow). Saturn's equatorial jet is very broad and strong;
+// narrower jets alternate at higher latitudes, the one at 77°N follows the polar hexagon.
+const JETS = [
+  [-90, 0], [-88, 0.45], [-85, 0], [-79, 0.05], [-74, -0.05], [-70, 0.35], [-66, 0], [-63, -0.05],
+  [-60, 0.25], [-55, -0.05], [-51, 0], [-46, 0.3], [-41, -0.1], [-36, 0.05], [-30, 0.45],
+  [-20, 0.95], [-10, 1.25], [0, 1.35], [10, 1.25], [20, 0.95], [30, 0.4], [36, 0.05], [40, -0.1],
+  [43, 0.1], [47, 0.45], [51, 0], [55, -0.08], [60, 0.3], [64, 0], [68, -0.06], [72, 0.05],
+  [74, 0], [77, 0.35], [80, 0], [85, 0], [88, 0.45], [90, 0]
+];
+// Strength of the small eddies
+const TURB = [
+  [-90, 0], [-86, 0.06], [-78, 0.1], [-66, 0.11], [-55, 0.11], [-45, 0.13], [-35, 0.16], [-25, 0.11],
+  [-15, 0.13], [-5, 0.1], [0, 0.1], [5, 0.1], [15, 0.13], [25, 0.11], [35, 0.16], [45, 0.13],
+  [55, 0.11], [66, 0.11], [74, 0.1], [80, 0.09], [86, 0.06], [90, 0]
+];
+const JET = 0.004;               // rad/s for a wind of 1
+
+const DEG = Math.PI / 180;
+const srgbToLin = c => c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+const hexLin = h => [1, 3, 5].map(i => srgbToLin(parseInt(h.slice(i, i + 2), 16) / 255));
+const smooth = x => x * x * (3 - 2 * x);
+const smoothstep = (a, b, x) => smooth(Math.min(1, Math.max(0, (x - a) / (b - a))));
+// piecewise interpolation between control points, eased (no kinks in the winds)
+function profile(points, latDeg, get) {
+  let i = 0;
+  while (i < points.length - 2 && points[i + 1][0] < latDeg) i++;
+  const [l0] = points[i], [l1] = points[i + 1];
+  const s = smooth(Math.min(1, Math.max(0, (latDeg - l0) / (l1 - l0))));
+  const a = get(points[i]), b = get(points[i + 1]);
+  return a.map((v, k) => v + (b[k] - v) * s);
+}
+const bandsLin = BANDS.map(([l, hex, h]) => [l, hexLin(hex), h]);
+const jetAt = latRad => profile(JETS, latRad / DEG, p => [p[1]])[0];
+
+const PROF_N = 1024;
+const profA = new Float32Array(PROF_N * 4), profB = new Float32Array(PROF_N * 4);
+for (let i = 0; i < PROF_N; i++) {
+  const lat = ((i + 0.5) / PROF_N - 0.5) * 180;
+  const c = profile(bandsLin, lat, p => [...p[1], p[2]]);
+  // many thin stripes on top of the main bands, as in the photo
+  const st = 0.045 * Math.sin(lat * 0.83 + 1.1 + 0.9 * Math.sin(lat * 0.21)) + 0.03 * Math.sin(lat * 1.9 + 2.3 * Math.sin(lat * 0.37))
+           + 0.015 * Math.sin(lat * 4.3 + 0.7);
+  const fade = 1 - smoothstep(70, 85, Math.abs(lat));
+  for (let k = 0; k < 3; k++) c[k] *= 1 + st * fade;
+  c[3] = Math.min(1, Math.max(0, c[3] + 2 * st * fade));
+  profA.set(c, i * 4);
+  profB.set([profile(JETS, lat, p => [p[1]])[0], profile(TURB, lat, p => [p[1]])[0], 0, 0], i * 4);
+}
+
+// Long-lived storms. lon, lat: degrees; a, b: semi-axes (degrees of arc, east and north);
+// v: peak wind (relative units), negative = counterclockwise seen with north up (anticyclones of
+// the south, cyclones of the north); rate: how fast the core keeps its color (1/s).
+const VORTICES = [
+  { lon: 30, lat: -55, a: 2.6, b: 1.6, v: -0.8, col: '#b38a6a', h: 0.6, rate: 0.04 },      // "Anne's spot"
+  { lon: 200, lat: 72.5, a: 2.4, b: 1.7, v: 0.6, col: '#a08872', h: 0.4, rate: 0.04 },     // brown spot (72°N)
+  { lon: 110, lat: 42, a: 1.4, b: 1.0, v: 0.7, col: '#e6dac8', h: 0.95, rate: 0.02 },      // white ovals
+  { lon: 250, lat: 39.5, a: 1.2, b: 0.85, v: 0.6, col: '#e3d7c5', h: 0.9, rate: 0.02 },
+  { lon: 330, lat: 42.5, a: 1.0, b: 0.75, v: 0.6, col: '#e3d7c5', h: 0.9, rate: 0.02 },
+  { lon: 300, lat: -42, a: 1.2, b: 0.8, v: -0.6, col: '#e3d7c5', h: 0.9, rate: 0.02 },
+  { lon: 150, lat: -38, a: 1.0, b: 0.7, v: -0.6, col: '#e3d7c5', h: 0.9, rate: 0.02 },
+  { lon: 60, lat: 26, a: 1.3, b: 0.8, v: -0.5, col: '#b39478', h: 0.3, rate: 0.05 },       // brown spots
+  { lon: 280, lat: 31, a: 1.0, b: 0.7, v: -0.5, col: '#b39478', h: 0.3, rate: 0.05 },
+  { lon: 0, lat: 89.2, a: 2.2, b: 1.6, v: -0.5, col: '#6a6560', h: 0.2, rate: 0.05, fixed: true },  // polar vortices
+  { lon: 0, lat: -89.2, a: 2.2, b: 1.6, v: 0.5, col: '#735f50', h: 0.2, rate: 0.05, fixed: true }
+].map(v => ({
+  lon: v.lon * DEG, lat: v.lat * DEG, a: v.a * DEG, b: v.b * DEG,
+  S: v.v * v.b * DEG / 1.52,        // streamfunction amplitude for that peak wind
+  col: hexLin(v.col), h: v.h, rate: v.rate, fixed: !!v.fixed
+}));
+const NV = 16;
+
+// Short-lived events: convective storms, dark spots…
+// lat: range(s) in degrees; rate: per second.
+const EVENTS = [
+  { rate: 0.04, lat: [[-5, 5]], rad: [0.8, 1.6], life: [10, 20], str: 0.15, col: '#f6ecdc', h: 1.0 },          // equatorial plumes
+  { rate: 0.05, lat: [[-36, -33]], rad: [0.5, 0.9], life: [6, 12], str: 0.2, col: '#efe5d6', h: 0.95 },       // "storm alley"
+  { rate: 0.04, lat: [[32, 34]], rad: [0.4, 0.7], life: [8, 16], str: 0.18, col: '#b09679', h: 0.2 },         // string of pearls
+  { rate: 0.05, lat: [[40, 45], [-45, -40], [55, 60], [-60, -55]], rad: [0.5, 0.9], life: [5, 10], str: 0.18, col: '#ebe0d0', h: 0.9 },
+  { rate: 0.03, lat: [[24, 28], [-28, -24], [62, 68]], rad: [0.5, 0.9], life: [6, 12], str: 0.18, col: '#b49a80', h: 0.25 }
+].map(e => ({ ...e, colLin: hexLin(e.col) }));
+const NE = 24;
+
+// The polar hexagon (fixed in the planet's frame) and the wavy "ribbon" jet at 47°N
+const HEX_R = 14 * DEG;          // polar distance of the hexagon's corners
+const RIBBON_K = 20;             // waves around the planet
+const RIBBON_RATE = RIBBON_K * 0.5 * jetAt(47 * DEG) * JET / Math.cos(47 * DEG);
+
+// ---------------------------------------------------------------------------
+// The rings: optical depth and color against distance from the center, after the measured
+// structure (km). Stored as transmittance at normal incidence (averages well into mipmaps:
+// a gap stays transparent when it gets thinner than a pixel) and color.
+// ---------------------------------------------------------------------------
+const RS = 60268;                          // Saturn's equatorial radius (km)
+const RING_IN = 73500, RING_OUT = 137300;  // range of the ring texture (the F ring is drawn apart)
+const RING_N = 16384;                      // ~3.9 km per texel
+
+function mulberry32(a) {
+  return () => {
+    a = a + 0x6D2B79F5 | 0;
+    let t = Math.imul(a ^ a >>> 15, 1 | a);
+    t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+    return ((t ^ t >>> 14) >>> 0) / 4294967296;
+  };
+}
+// smooth 1D value noise, lattice spacing 1, ~[-1, 1]
+function makeNoise(seed) {
+  const rnd = mulberry32(seed), N = 8192, v = new Float32Array(N);
+  for (let i = 0; i < N; i++) v[i] = rnd() * 2 - 1;
+  return x => {
+    const i = Math.floor(x), f = x - i, s = f * f * (3 - 2 * f);
+    return v[i & (N - 1)] * (1 - s) + v[(i + 1) & (N - 1)] * s;
+  };
+}
+const nz = [11, 23, 37, 41, 53, 67, 79, 83].map(makeNoise);
+const win = (r, a, b, soft) => smoothstep(a - soft, a + soft, r) * (1 - smoothstep(b - soft, b + soft, r));
+
+// colors (sRGB) of the ring regions
+const RC = {
+  C: hexLin('#8f8984'), CD: hexLin('#8c8783'),
+  B1: hexLin('#a29a90'), B2: hexLin('#bdb1a2'), B3: hexLin('#cdbfae'), B4: hexLin('#c8bdb0'),
+  A: hexLin('#c0b8ae'), Aout: hexLin('#b8b1a9')
+};
+const mixc = (a, b, t) => a.map((v, i) => v + (b[i] - v) * t);
+
+// density waves: resonances with the moons (km), launched outwards with a shortening wavelength
+const WAVES = [[96234, 0.5], [125270, 0.35], [128940, 0.2], [130700, 0.3], [132300, 0.25], [134265, 0.3], [135664, 0.25]];
+
+const C_PLATEAUS = [[84630, 84960, 0.36], [85470, 85770, 0.42], [86400, 86610, 0.3], [88430, 88600, 0.32],
+                    [88900, 89180, 0.38], [89330, 89790, 0.34], [90620, 90780, 0.3]];
+const CD_BANDS = [[118290, 118580, 0.16], [118640, 118920, 0.13], [118980, 119390, 0.12], [119420, 119840, 0.11]];
+const GAPS = [ // [inner, outer]
+  [77745, 77925], [87340, 87610], [88690, 88725], [90198, 90222],          // C ring: Colombo, Maxwell, Bond, Dawes
+  [117580, 117930], [118183, 118285], [118597, 118630], [118931, 118969],  // Cassini division: Huygens, Herschel,
+  [119400, 119410], [119845, 120086], [120240, 120250], [120305, 120318],  //   Russell, Jeffreys, Kuiper, Laplace, Bessel, Barnard
+  [133423, 133745], [136485, 136527]                                       // A ring: Encke, Keeler
+];
+const RINGLETS = [ // [center, half-width, tau]
+  [77871, 12, 0.5], [87510, 32, 1.4], [88712, 8, 0.6], [90210, 6, 0.4],    // Titan, Maxwell, 1.470 and 1.495 ringlets
+  [117830, 14, 1.2], [119940, 18, 0.25], [133590, 8, 0.04]                  // Huygens, Laplace ringlets, Encke ringlets
+];
+
+function ringProfile(r) {
+  let tau = 0, col = RC.C;
+  if (r >= 74490 && r < 92000) {                       // C ring: dark, thin, with plateaus
+    const x = (r - 74490) / (92000 - 74490);
+    tau = 0.045 + 0.05 * x + 0.02 * nz[0](r / 900) + 0.01 * nz[1](r / 160);
+    for (const [a, b, t] of C_PLATEAUS) {
+      const w = win(r, a, b, 12);
+      tau += (t + 0.04 * nz[2](r / 40) - tau) * w;
+    }
+    tau += 0.14 * smoothstep(90750, 92000, r);         // the C ring ramp
+    col = RC.C;
+  } else if (r >= 92000 && r < 117580) {               // B ring: bright and opaque
+    const b1 = 1.05 + 0.22 * Math.sin(r / 28 + 4 * nz[3](r / 900)) * (0.6 + 0.4 * nz[4](r / 300)) + 0.12 * nz[5](r / 120);
+    const b2 = 2.3 + 1.3 * nz[3](r / 260) + 0.7 * nz[4](r / 55);
+    const b3 = 4.6 + 1.2 * nz[5](r / 420) + 0.6 * nz[6](r / 80);
+    const b4 = 2.6 + 1.0 * nz[6](r / 300) + 0.5 * nz[7](r / 65);
+    const s12 = smoothstep(98800, 99300, r), s23 = smoothstep(103600, 104300, r), s34 = smoothstep(109700, 110300, r);
+    tau = b1 + (b2 - b1) * s12;
+    tau += (b3 - tau) * s23;
+    tau += (b4 - tau) * s34;
+    tau = Math.max(tau, 0.65) * smoothstep(91990, 92060, r) + 0.2 * (1 - smoothstep(91990, 92060, r));
+    col = mixc(mixc(mixc(RC.B1, RC.B2, s12), RC.B3, s23), RC.B4, s34);
+    col = col.map(c => c * (1 + 0.05 * nz[1](r / 500)));
+  } else if (r >= 117580 && r < 122050) {              // Cassini division
+    tau = 0.07 + 0.025 * nz[2](r / 200);
+    for (const [a, b, t] of CD_BANDS) tau += (t - tau) * win(r, a, b, 10);
+    tau += 0.1 * smoothstep(120320, 122050, r);        // the Cassini division ramp
+    col = RC.CD;
+  } else if (r >= 122050 && r <= 136775) {             // A ring
+    tau = 0.85 - 0.3 * smoothstep(122300, 126500, r) - 0.07 * smoothstep(128000, 133000, r)
+        - 0.18 * smoothstep(133700, 136700, r) + 0.05 * nz[3](r / 220) + 0.025 * nz[4](r / 50);
+    for (const [r0, amp] of WAVES) {
+      const x = r - r0;
+      if (x < 0 || x > 500) continue;
+      const env = smoothstep(0, 30, x) * Math.exp(-x / 160);
+      tau *= 1 + amp * env * Math.sin(2 * Math.PI * (x + x * x / 120) / 34);
+    }
+    col = mixc(RC.A, RC.Aout, smoothstep(130000, 136000, r));
+  }
+  // B ring density wave (Janus 2:1)
+  if (r > 96234 && r < 96734) {
+    const x = r - 96234;
+    tau *= 1 + 0.3 * smoothstep(0, 30, x) * Math.exp(-x / 160) * Math.sin(2 * Math.PI * (x + x * x / 120) / 34);
+  }
+  for (const [a, b] of GAPS) tau *= 1 - 0.97 * win(r, a, b, 2);
+  for (const [c, h, t] of RINGLETS) tau += t * win(r, c - h, c + h, 2);
+  return [Math.max(tau, 0), col];
+}
+
+function ringLevels(maxW) {
+  const lv = new Float32Array(RING_N * 4);
+  for (let i = 0; i < RING_N; i++) {
+    const r = RING_IN + (i + 0.5) / RING_N * (RING_OUT - RING_IN);
+    const [tau, col] = ringProfile(r);
+    lv.set([col[0], col[1], col[2], Math.exp(-tau)], i * 4);
+  }
+  // halve: average the transmittance, and the colors weighted by opacity
+  const halve = (src, w) => {
+    const out = new Float32Array(w * 2);
+    for (let i = 0; i < w / 2; i++) {
+      const a = i * 8, b = a + 4, oa = 1 - src[a + 3], ob = 1 - src[b + 3], o = oa + ob;
+      for (let c = 0; c < 3; c++) out[i * 4 + c] = o > 1e-6 ? (src[a + c] * oa + src[b + c] * ob) / o : 0.5 * (src[a + c] + src[b + c]);
+      out[i * 4 + 3] = 0.5 * (src[a + 3] + src[b + 3]);
+    }
+    return out;
+  };
+  let w = RING_N, cur = lv;
+  while (w > maxW) { cur = halve(cur, w); w /= 2; }
+  const levels = [];
+  for (; w >= 1; w /= 2) { levels.push([cur, w]); if (w > 1) cur = halve(cur, w); }
+  return levels;
+}
+
+// ---------------------------------------------------------------------------
+// Moons: distance and radius (in Saturn radii), period (h), color, starting angle (deg, from the
+// direction of the camera, prograde). Tethys, Dione and Rhea start where they are in the photo.
+// ---------------------------------------------------------------------------
+const MOONS = [
+  { name: 'Mimas', a: 185539 / RS, r: 198 / RS, P: 22.59, col: '#bdbab6', th: 140 },
+  { name: 'Enceladus', a: 237948 / RS, r: 252 / RS, P: 32.89, col: '#f6f7f8', th: 235 },
+  { name: 'Tethys', a: 294619 / RS, r: 531 / RS, P: 45.31, col: '#e4e2de', th: -7.8 },
+  { name: 'Dione', a: 377396 / RS, r: 561 / RS, P: 65.69, col: '#cfccc7', th: -2.5 },
+  { name: 'Rhea', a: 527108 / RS, r: 764 / RS, P: 108.42, col: '#ccc8c2', th: 3.1 }
+].map(m => ({ ...m, colLin: hexLin(m.col), th: m.th * DEG }));
+const NM = MOONS.length;
+const NS = 12;                   // B ring spokes at a time
+const RSYNC = 1.851;             // synchronous orbit (R): ring particles there turn with the planet
+
+// ---------------------------------------------------------------------------
+// Shaders
+// ---------------------------------------------------------------------------
+const VS = `#version 300 es
+in vec2 aPos;
+out vec2 vUv;
+void main() { vUv = aPos * 0.5 + 0.5; gl_Position = vec4(aPos, 0.0, 1.0); }`;
+
+const COMMON = `
+#define PI 3.14159265
+#define NV ${NV}
+#define NE ${NE}
+uniform sampler2D uProfA;   // band color (linear) + cloud height
+uniform sampler2D uProfB;   // x: zonal wind, y: eddy strength
+uniform float uRibbon;      // phase of the ribbon wave
+vec4 profA(float lat) { return texture(uProfA, vec2(lat / PI + 0.5, 0.5)); }
+vec4 profB(float lat) { return texture(uProfB, vec2(lat / PI + 0.5, 0.5)); }
+float wrapPi(float x) { return x - 2.0 * PI * floor((x + PI) / (2.0 * PI)); }
+vec3 hash33(vec3 p) {
+  p = fract(p * vec3(0.1031, 0.1030, 0.0973));
+  p += dot(p, p.yxz + 33.33);
+  return fract((p.xxy + p.yxx) * p.zyx);
+}
+float hash13(vec3 p) {
+  p = fract(p * 0.1031);
+  p += dot(p, p.zyx + 31.32);
+  return fract((p.x + p.y) * p.z);
+}
+// gradient noise, periodic in x with period P (longitude wraps around), ~[-0.7, 0.7]
+float gnoiseP(vec3 p, float P) {
+  vec3 i = floor(p), f = p - i;
+  vec3 u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+  float r[8];
+  for (int k = 0; k < 8; k++) {
+    vec3 o = vec3(float(k & 1), float((k >> 1) & 1), float((k >> 2) & 1));
+    vec3 g = hash33(vec3(mod(i.x + o.x, P), i.y + o.y, i.z + o.z) + vec3(13.1, 71.7, 5.3)) * 2.0 - 1.0;
+    r[k] = dot(g, f - o);
+  }
+  return mix(mix(mix(r[0], r[1], u.x), mix(r[2], r[3], u.x), u.y),
+             mix(mix(r[4], r[5], u.x), mix(r[6], r[7], u.x), u.y), u.z);
+}
+// How far north (rad) the bands are pushed at this point: the polar hexagon, whose corners sit
+// ${(90 - HEX_R / DEG).toFixed(0)}° from the pole and which stays fixed in the planet's frame, and
+// the wave travelling along the jet at 47°N.
+float bandShift(float lon, float lat) {
+  float ph = mod(lon + PI / 6.0, PI / 3.0) - PI / 6.0;
+  float rho = ${HEX_R.toFixed(5)} * 0.8660254 / cos(ph);
+  float hex = (rho - ${(HEX_R * 0.9085).toFixed(5)}) * smoothstep(1.12, 1.27, lat);
+  float rib = 0.008 * sin(${RIBBON_K.toFixed(1)} * lon - uRibbon) * exp(-pow((lat - 0.8203) / 0.06, 2.0));
+  return rib - hex;
+}
+`;
+
+// Wind field: zonal jets + curl of a streamfunction (storms, evolving eddies, the meanders of the
+// hexagon and of the ribbon), so the flow folds and stretches the clouds without creating or
+// destroying them. Output: (dlon/dt, dlat/dt) in rad/s.
+const VEL_FS = `#version 300 es
+precision highp float;
+${COMMON}
+out vec4 fragColor;
+uniform vec2 uRes;
+uniform float uTime, uJet;
+uniform vec4 uVo[NV];      // storms: lon, lat, a, b (rad)
+uniform vec4 uVs[NV];      // x: streamfunction amplitude
+uniform int uNV;
+float psi(float lon, float lat) {
+  float cl = cos(lat);
+  float ps = 0.0, calm = 0.0;
+  for (int k = 0; k < NV; k++) {
+    if (k >= uNV) break;
+    vec4 v = uVo[k];
+    float dx = wrapPi(lon - v.x) * cl / v.z, dy = (lat - v.y) / v.w;
+    float r2 = dx * dx + dy * dy;
+    if (r2 > 9.0) continue;
+    float r4 = r2 * r2;
+    ps += uVs[k].x * exp(-r4);                  // flat core, fast collar
+    calm = max(calm, exp(-r4 * 0.3));           // no small eddies inside a storm
+  }
+  // a jet whose streamlines are pushed north by s: psi gains s times its wind
+  ps += bandShift(lon, lat) * profB(lat).x;
+  float A = profB(lat).y * (1.0 - calm);
+  // eddies, stretched along the bands; each octave: (cells around, cells per radian of latitude)
+  float x = lon / (2.0 * PI) + 0.5;
+  float n = 0.60 / 19.0 * gnoiseP(vec3(x * 48.0, lat * 19.0, uTime * 0.010), 48.0)
+          + 0.42 / 41.0 * gnoiseP(vec3(x * 110.0, lat * 41.0, uTime * 0.022 + 5.0), 110.0)
+          + 0.30 / 88.0 * gnoiseP(vec3(x * 240.0, lat * 88.0, uTime * 0.045 + 11.0), 240.0)
+          + 0.18 / 190.0 * gnoiseP(vec3(x * 520.0, lat * 190.0, uTime * 0.080 + 17.0), 520.0);
+  return ps + A * n;
+}
+void main() {
+  vec2 uv = gl_FragCoord.xy / uRes;
+  float lon = (uv.x - 0.5) * 2.0 * PI, lat = (uv.y - 0.5) * PI;
+  float h = 0.5 * PI / uRes.y;
+  float cl = max(cos(lat), 0.02);
+  float dpLat = (psi(lon, lat + h) - psi(lon, lat - h)) / (2.0 * h);
+  float dpLon = (psi(lon + h, lat) - psi(lon - h, lat)) / (2.0 * h);
+  float ue = profB(lat).x - dpLat;      // eastward
+  float vn = dpLon / cl;                // northward
+  float polar = 1.0 - smoothstep(1.50, 1.56, abs(lat));
+  fragColor = vec4(ue / cl * uJet * polar, vn * uJet * polar, 0.0, 1.0);
+}`;
+
+// Starting state: the bands, with wavy edges and some mottling
+const INIT_FS = `#version 300 es
+precision highp float;
+${COMMON}
+out vec4 fragColor;
+uniform vec2 uRes;
+uniform vec4 uVo[NV], uVc[NV];
+uniform int uNV;
+void main() {
+  vec2 uv = gl_FragCoord.xy / uRes;
+  float lon = (uv.x - 0.5) * 2.0 * PI, lat = (uv.y - 0.5) * PI;
+  float lw = lat - bandShift(lon, lat)
+           + 0.012 * gnoiseP(vec3(uv.x * 36.0, lat * 14.0, 1.3), 36.0)
+           + 0.005 * gnoiseP(vec3(uv.x * 120.0, lat * 40.0, 7.1), 120.0);
+  vec4 c = profA(lw);
+  c.rgb *= 1.0 + 0.03 * gnoiseP(vec3(uv.x * 90.0, lat * 60.0, 2.2), 90.0)
+               + 0.02 * gnoiseP(vec3(uv.x * 300.0, lat * 160.0, 4.4), 300.0);
+  for (int k = 0; k < NV; k++) {
+    if (k >= uNV) break;
+    vec4 v = uVo[k];
+    float dx = wrapPi(lon - v.x) * cos(lat) / v.z, dy = (lat - v.y) / v.w;
+    c = mix(c, uVc[k], 1.0 - smoothstep(0.3, 0.8, dx * dx + dy * dy));
+  }
+  fragColor = c;
+}`;
+
+// One simulation step: semi-Lagrangian advection (RK2 back-trace, Catmull-Rom resampling,
+// clamped so it never overshoots), slow relaxation towards the mean bands, storm cores and
+// short-lived events as sources.
+const ADV_FS = `#version 300 es
+precision highp float;
+${COMMON}
+out vec4 fragColor;
+uniform sampler2D uState, uVel;
+uniform vec2 uRes;
+uniform float uDt, uTau, uTime;
+uniform uint uStep;
+uniform float uRound;           // 0.5: the GPU rounds to nearest, 0: it truncates
+uniform vec4 uVo[NV], uVc[NV], uVs[NV];
+uniform int uNV;
+uniform vec4 uEv[NE], uEc[NE];    // events: lon, lat, radius, strength | color, height
+uniform int uNE;
+uvec4 pcg4d(uvec4 v) {
+  v = v * 1664525u + 1013904223u;
+  v.x += v.y * v.w; v.y += v.z * v.x; v.z += v.x * v.y; v.w += v.y * v.z;
+  v ^= v >> 16u;
+  v.x += v.y * v.w; v.y += v.z * v.x; v.z += v.x * v.y; v.w += v.y * v.z;
+  return v;
+}
+vec4 fetchW(ivec2 p) {
+  ivec2 s = ivec2(uRes);
+  p.x = (p.x % s.x + s.x) % s.x;
+  p.y = clamp(p.y, 0, s.y - 1);
+  return texelFetch(uState, p, 0);
+}
+vec4 sampleCR(vec2 uv) {
+  vec2 p = uv * uRes - 0.5;
+  vec2 fl = floor(p), f = p - fl;
+  vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+  vec2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+  vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+  vec2 w3 = f * f * (-0.5 + 0.5 * f);
+  vec2 w12 = w1 + w2;
+  vec2 t0 = (fl - 0.5) / uRes, t3 = (fl + 2.5) / uRes, t12 = (fl + 0.5 + w2 / w12) / uRes;
+  vec4 r = (textureLod(uState, vec2(t0.x, t0.y), 0.0) * w0.x + textureLod(uState, vec2(t12.x, t0.y), 0.0) * w12.x + textureLod(uState, vec2(t3.x, t0.y), 0.0) * w3.x) * w0.y
+         + (textureLod(uState, vec2(t0.x, t12.y), 0.0) * w0.x + textureLod(uState, vec2(t12.x, t12.y), 0.0) * w12.x + textureLod(uState, vec2(t3.x, t12.y), 0.0) * w3.x) * w12.y
+         + (textureLod(uState, vec2(t0.x, t3.y), 0.0) * w0.x + textureLod(uState, vec2(t12.x, t3.y), 0.0) * w12.x + textureLod(uState, vec2(t3.x, t3.y), 0.0) * w3.x) * w3.y;
+  ivec2 i = ivec2(fl);
+  vec4 a = fetchW(i), b = fetchW(i + ivec2(1, 0)), c = fetchW(i + ivec2(0, 1)), d = fetchW(i + ivec2(1, 1));
+  return clamp(r, min(min(a, b), min(c, d)), max(max(a, b), max(c, d)));
+}
+void main() {
+  vec2 uv = gl_FragCoord.xy / uRes;
+  float lon = (uv.x - 0.5) * 2.0 * PI, lat = (uv.y - 0.5) * PI;
+  const vec2 toUV = vec2(0.5 / PI, 1.0 / PI);
+  vec2 v1 = textureLod(uVel, uv, 0.0).xy;
+  vec2 v2 = textureLod(uVel, uv - 0.5 * uDt * v1 * toUV, 0.0).xy;
+  vec2 src = uv - uDt * v2 * toUV;
+  src.y = clamp(src.y, 0.5 / uRes.y, 1.0 - 0.5 / uRes.y);
+  vec4 c = sampleCR(src);
+
+  // slow return to the mean bands (with a little static variation along them); the hexagon and
+  // the ribbon wave shape the bands themselves
+  vec4 tgt = profA(lat - bandShift(lon, lat));
+  tgt.rgb *= 1.0 + 0.03 * gnoiseP(vec3(uv.x * 24.0, lat * 12.0, 3.7), 24.0);
+  float tau = uTau * mix(1.0, 0.3, smoothstep(1.2, 1.3, abs(lat)));   // the hexagon keeps its shape
+  c = mix(c, tgt, 1.0 - exp(-uDt / tau));
+  // fresh small-scale variations, that the winds then shear into streaks and filaments
+  float fn = gnoiseP(vec3(uv.x * 260.0, lat * 95.0, uTime * 0.05), 260.0) * 0.75
+           + gnoiseP(vec3(uv.x * 640.0, lat * 230.0, uTime * 0.09 + 3.0), 640.0) * 0.25;
+  c.rgb *= 1.0 + uDt * 0.008 * fn * profB(lat).y;
+  c.a += uDt * 0.01 * fn;
+
+  float cl = cos(lat);
+  for (int k = 0; k < NV; k++) {
+    if (k >= uNV) break;
+    vec4 v = uVo[k];
+    float dx = wrapPi(lon - v.x) * cl / v.z, dy = (lat - v.y) / v.w;
+    float r2 = dx * dx + dy * dy;
+    if (r2 > 1.6) continue;
+    // darker rim (white ovals), kept going around by the storm's own winds
+    float rim = exp(-pow((r2 - 1.0) / 0.22, 2.0)) * uVs[k].z;
+    c.rgb = mix(c.rgb, tgt.rgb * vec3(0.9, 0.86, 0.82), 1.0 - exp(-uDt * 0.04 * rim));
+    float core = 1.0 - smoothstep(0.25, 0.75, r2);
+    vec4 vcol = uVc[k] * vec4(vec3(mix(0.9, 1.06, smoothstep(0.05, 0.6, r2))), 1.0);   // darker heart
+    c = mix(c, vcol, 1.0 - exp(-uDt * uVs[k].y * core));
+  }
+  for (int k = 0; k < NE; k++) {
+    if (k >= uNE) break;
+    vec4 e = uEv[k];
+    float dx = wrapPi(lon - e.x) * cl, dy = lat - e.y;
+    float d2 = (dx * dx + dy * dy) / (e.z * e.z);
+    if (d2 > 9.0) continue;
+    c = mix(c, uEc[k], 1.0 - exp(-uDt * e.w * exp(-d2)));
+  }
+  // Stochastic rounding. The state is stored as half floats, whose steps (~0.001) are larger
+  // than the slow changes of one step (relaxation, forcing): plain rounding would erase them,
+  // and GPUs that truncate instead of rounding would make the colors fade a little at every
+  // step. A random dither of one step (offset to match how this GPU rounds) is right on average.
+  vec4 ulp = exp2(floor(log2(max(c, vec4(6.2e-5)))) - 10.0);
+  uvec4 h = pcg4d(uvec4(uvec2(gl_FragCoord.xy), uStep, 7u));
+  vec4 rnd = vec4(h >> 8u) * (1.0 / 16777216.0);
+  fragColor = max(c, 0.0) + (rnd - uRound) * ulp;
+}`;
+
+// Rendering: the oblate planet, the rings, the moons and the shadows they cast on each other
+const SCENE_FS = `#version 300 es
+precision highp float;
+${COMMON}
+#define NM ${NM}
+#define NS ${NS}
+in vec2 vUv;
+out vec4 fragColor;
+uniform sampler2D uState, uVel, uRing;
+uniform vec3 uCamPos, uCamRight, uCamUp, uCamFwd, uSun;
+uniform float uTanF, uAspect, uSpin, uExposure, uFade, uTime, uSimTime;
+uniform float uOmS, uRingT;       // synchronous angular velocity (rad/s), ring clock (s)
+uniform vec2 uRes, uSimRes, uRingRange;
+uniform vec4 uMoon[NM], uMoonC[NM];   // position, radius | color, lit fraction (eclipses)
+uniform vec4 uSpoke[NS];              // angle at birth, age, life, strength
+uniform int uNS;
+const float FLAT = 0.09796;                       // Saturn's flattening
+const vec3 SQ = vec3(1.0, 1.0 / (1.0 - FLAT), 1.0); // ellipsoid -> unit sphere
+const float RING_GAIN = 1.25;
+
+// Catmull-Rom (sharp) magnification of the simulation, for close-ups
+vec4 stateCR(vec2 uv) {
+  vec2 p = uv * uSimRes - 0.5;
+  vec2 fl = floor(p), f = p - fl;
+  vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+  vec2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+  vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+  vec2 w3 = f * f * (-0.5 + 0.5 * f);
+  vec2 w12 = w1 + w2;
+  vec2 t0 = (fl - 0.5) / uSimRes, t3 = (fl + 2.5) / uSimRes, t12 = (fl + 0.5 + w2 / w12) / uSimRes;
+  return (textureLod(uState, vec2(t0.x, t0.y), 0.0) * w0.x + textureLod(uState, vec2(t12.x, t0.y), 0.0) * w12.x + textureLod(uState, vec2(t3.x, t0.y), 0.0) * w3.x) * w0.y
+       + (textureLod(uState, vec2(t0.x, t12.y), 0.0) * w0.x + textureLod(uState, vec2(t12.x, t12.y), 0.0) * w12.x + textureLod(uState, vec2(t3.x, t12.y), 0.0) * w3.x) * w12.y
+       + (textureLod(uState, vec2(t0.x, t3.y), 0.0) * w0.x + textureLod(uState, vec2(t12.x, t3.y), 0.0) * w12.x + textureLod(uState, vec2(t3.x, t3.y), 0.0) * w3.x) * w3.y;
+}
+// Filaments finer than the simulation grid, carried by its winds (two staggered flow-map
+// phases, cross-faded, so they never stretch too far)
+float fineDetail(vec2 uv, float lat) {
+  vec2 vel = textureLod(uVel, uv, 0.0).xy * vec2(0.5 / PI, 1.0 / PI);
+  const float P = 6.0;
+  float r = 0.0;
+  for (int i = 0; i < 2; i++) {
+    float ph = uSimTime / P + 0.5 * float(i);
+    float fr = fract(ph), cyc = floor(ph);
+    vec2 q = uv - vel * fr * P;
+    float lw = (q.y - 0.5) * PI;
+    float d = 0.65 * gnoiseP(vec3(q.x * 3000.0, lw * 1400.0, cyc * 7.31 + float(i) * 3.1), 3000.0)
+            + 0.35 * gnoiseP(vec3(q.x * 6400.0, lw * 3100.0, cyc * 5.17 + float(i) * 9.7), 6400.0);
+    r += d * (1.0 - abs(2.0 * fr - 1.0));
+  }
+  return r;
+}
+
+// Rings: color and normal optical depth from the texture (filtered over the pixel's footprint)
+vec4 ringTex(float u, vec2 g) {
+  vec4 s = textureGrad(uRing, vec2(u, 0.5), vec2(g.x, 0.0), vec2(g.y, 0.0));
+  return vec4(s.rgb, -log(clamp(s.a, 1e-4, 1.0)));
+}
+// The F ring: narrow, clumpy and slightly eccentric, with fainter strands beside it
+float fRing(float r, float th, float dr) {
+  float x = r - (2.32665 + 0.0058 * cos(th - 1.3));
+  if (abs(x) > 0.03 + 4.0 * dr) return 0.0;
+  float thF = (th - uOmS * ${(Math.pow(RSYNC / 2.32665, 1.5)).toFixed(5)} * uRingT) / (2.0 * PI);   // orbiting with it
+  float clump = gnoiseP(vec3(thF * 90.0, 0.5, 3.0), 90.0) + 0.5 * gnoiseP(vec3(thF * 420.0, 2.5, 7.0), 420.0);
+  float off = 0.0012 * gnoiseP(vec3(thF * 24.0, 4.5, 1.0), 24.0);
+  float w = 0.0008, we = sqrt(w * w + dr * dr);
+  float core = 0.035 * max(1.0 + 1.6 * clump, 0.15) * (w / we) * exp(-pow((x - off) / we, 2.0));
+  float ws = 0.0005, wse = sqrt(ws * ws + dr * dr);
+  float strands = 0.025 * (ws / wse) * (exp(-pow((x - 1.6 * off - 0.0042) / wse, 2.0)) + exp(-pow((x + off - 0.0036) / wse, 2.0)));
+  return core + strands + 0.004 * exp(-pow(x / 0.007, 2.0));
+}
+// Spokes: dusty radial smudges over the B ring, born turning with the planet, then sheared as
+// the dust orbits at the speed of its own distance
+float spokes(float r, float th) {
+  if (r < 1.66 || r > 1.98) return 0.0;
+  float s = 0.0;
+  float omK = uOmS * pow(${RSYNC.toFixed(3)} / r, 1.5);
+  for (int k = 0; k < NS; k++) {
+    if (k >= uNS) break;
+    vec4 sp = uSpoke[k];
+    float d = wrapPi(th - sp.x - omK * sp.y) * r;
+    float w = 0.012 + 0.03 * sp.y / sp.z;
+    float rr = smoothstep(1.70, 1.76, r) * (1.0 - smoothstep(1.90 + 0.04 * fract(sp.x * 7.3), 1.97, r));
+    s += sp.w * sin(PI * clamp(sp.y / sp.z, 0.0, 1.0)) * rr * exp(-d * d / (w * w));
+  }
+  return min(s, 1.0);
+}
+// Shadow of the planet (on the rings, on the moons): 0 in the shadow
+float planetShadow(vec3 p, float soft) {
+  vec3 o = p * SQ, d = uSun * SQ;
+  float a = dot(d, d), b = dot(o, d);
+  float tc = -b / a;
+  if (tc < 0.0) return 1.0;
+  float dist = length(o + d * tc);
+  return smoothstep(1.0 - soft, 1.0 + soft, dist);
+}
+// Shadows of the moons
+float moonShadow(vec3 p, float soft) {
+  float s = 1.0;
+  for (int k = 0; k < NM; k++) {
+    vec3 w = uMoon[k].xyz - p;
+    float t = dot(w, uSun);
+    if (t <= 0.0) continue;
+    float dd = length(w - uSun * t), rm = uMoon[k].w;
+    float pen = 0.00049 * t + soft;     // penumbra (the Sun is ~0.03° wide from Saturn) + pixel
+    s *= smoothstep(rm - pen, rm + pen, dd);
+  }
+  return s;
+}
+
+vec3 aces(vec3 x) { return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0); }
+
+void main() {
+  vec2 uv = vUv * 2.0 - 1.0;
+  vec3 rd = normalize(uCamFwd + uv.x * uAspect * uTanF * uCamRight + uv.y * uTanF * uCamUp);
+  float pxa = 2.0 * uTanF / uRes.y;                 // pixel size (rad)
+
+  // ---- the planet
+  vec3 o = uCamPos * SQ, d = rd * SQ;
+  float a = dot(d, d), b = dot(o, d), c = dot(o, o) - 1.0;
+  float disc = b * b - a * c;
+  float tc = -b / a;
+  vec3 pc = o + d * tc;
+  float dist = length(pc);
+  float pxw = max(tc, 1e-3) * pxa;                  // pixel size at the planet
+  float cover = tc > 0.0 ? clamp((1.0 - dist) / pxw + 0.5, 0.0, 1.0) : 0.0;   // antialiased limb
+  float tP = disc > 0.0 ? (-b - sqrt(disc)) / a : tc;
+
+  vec3 q = disc > 0.0 ? o + d * tP : pc / dist;     // point on the unit sphere
+  vec3 n = normalize(q * SQ);                       // ellipsoid normal
+  vec3 P = q / SQ;                                  // point on the planet
+  float lat = asin(clamp(q.y, -1.0, 1.0));
+  float lon = atan(q.x, q.z) - uSpin;
+  vec2 tuv = vec2(fract(lon / (2.0 * PI) + 0.5), lat / PI + 0.5);
+  vec2 gx = dFdx(tuv), gy = dFdy(tuv);
+  gx.x -= round(gx.x); gy.x -= round(gy.x);         // no seam where longitude wraps
+  vec4 s = textureGrad(uState, tuv, gx, gy);
+  // simulation texels per screen pixel: below 1, the grid is magnified
+  float fpx = max(length(gx * uSimRes), length(gy * uSimRes));
+  float close = 1.0 - smoothstep(0.45, 0.9, fpx);
+  float fine = 0.0;
+  if (close > 0.0 && cover > 0.0) {
+    vec4 sc = stateCR(tuv);
+    s = mix(s, clamp(sc, 0.0, 1.5), close);
+    float dc = 1.0 - smoothstep(0.12, 0.30, fpx * 3000.0 / uSimRes.x * 0.5);
+    fine = fineDetail(tuv, lat) * dc * close;
+  }
+
+  // where the planet's surface sees the Sun through the ring plane (the rings' shadow)
+  float ringU = (length((P + uSun * (-P.y / uSun.y)).xz) - uRingRange.x) / (uRingRange.y - uRingRange.x);
+  vec2 ringG = vec2(dFdx(ringU), dFdy(ringU));
+
+  // ---- the ring plane
+  float tR = abs(rd.y) > 1e-6 ? -uCamPos.y / rd.y : -1.0;
+  vec3 pR = uCamPos + rd * max(tR, 0.0);
+  float rR = length(pR.xz);
+  float uR = (rR - uRingRange.x) / (uRingRange.y - uRingRange.x);
+  vec2 gR = vec2(dFdx(uR), dFdy(uR));
+
+  vec3 V = -rd;
+  vec3 col = vec3(0.0);
+
+  // layers, composited from back to front: planet, rings, moons
+  float lt[NM + 2];
+  vec4 lc[NM + 2];                                  // premultiplied color, coverage
+
+  // planet
+  {
+    // relief from the cloud height (only shows near the terminator)
+    vec2 tx = vec2(1.0 / uSimRes.x, 0.0), ty = vec2(0.0, 1.0 / uSimRes.y);
+    float hE = textureGrad(uState, tuv + tx, gx, gy).a - textureGrad(uState, tuv - tx, gx, gy).a;
+    float hN = textureGrad(uState, tuv + ty, gx, gy).a - textureGrad(uState, tuv - ty, gx, gy).a;
+    vec3 east = normalize(vec3(q.z, 0.0, -q.x) + 1e-5);
+    vec3 north = cross(n, east);
+    float k = 0.25 / (2.0 * PI / uSimRes.x) * 0.0025;
+    vec3 nb = normalize(n - k * (hE / max(cos(lat), 0.1) * east + hN * north));
+
+    float mu = max(dot(n, V), 1e-3);
+    float mu0 = dot(nb, uSun);
+    // Minnaert limb darkening
+    const float KM = 0.85;
+    float I = pow(max(mu0, 0.0), KM) * pow(mu, KM - 1.0);
+    I *= smoothstep(-0.04, 0.06, dot(n, uSun));     // soft terminator
+    // shadows: rings (seen through), moons
+    float sh = 1.0;
+    if (P.y * uSun.y < 0.0) {
+      float span = uRingRange.y - uRingRange.x;
+      float rs = mix(uRingRange.x, uRingRange.y, ringU);
+      vec2 g = clamp(ringG, -0.02, 0.02);
+      float tauS = ringU > 0.0 && ringU < 1.0 ? ringTex(ringU, g).a : 0.0;
+      vec3 pS = P + uSun * (-P.y / uSun.y);
+      tauS += fRing(rs, atan(pS.x, pS.z), length(g) * span);
+      sh = exp(-tauS / abs(uSun.y));
+    }
+    sh *= moonShadow(P, pxw * 0.7);
+    I *= sh;
+
+    vec3 alb = max(s.rgb, 0.0) * (1.0 + 0.12 * fine);
+    // thick haze: the bands fade towards the limb and the poles
+    float hz = 0.40 * pow(1.0 - mu, 2.2) + 0.18 * smoothstep(1.0, 1.45, abs(lat));
+    alb = mix(alb, vec3(0.50, 0.50, 0.52), clamp(hz, 0.0, 0.7));
+    vec3 pcol = alb * I;
+    // the haze scatters a little bluish light of its own along the limb
+    pcol += vec3(0.018, 0.025, 0.036) * pow(1.0 - mu, 2.0) * smoothstep(-0.25, 0.3, dot(n, uSun));
+    // backlit, the haze shines along the limb (forward scattering)
+    pcol += vec3(0.55, 0.45, 0.32) * 0.35 * pow(max(dot(rd, uSun), 0.0), 4.0) * pow(1.0 - mu, 5.0) * smoothstep(-0.2, 0.05, dot(n, uSun));
+    // ringshine: the sunlit face of the rings lights the hemisphere that faces it, night side included
+    float ringside = n.y * sign(uSun.y);
+    pcol += alb * 0.028 * smoothstep(0.0, 0.35, ringside) * (1.0 - 0.6 * ringside) * abs(uSun.y) / 0.1;
+    // warmer, slightly richer colors, like the Voyager photo
+    float lum = dot(pcol, vec3(0.2126, 0.7152, 0.0722));
+    pcol = max(mix(vec3(lum), pcol, 0.9) * vec3(1.05, 0.985, 0.96), 0.0);
+    lt[0] = cover > 0.0 ? tP : -1.0;
+    lc[0] = vec4(pcol * cover, cover);
+  }
+
+  // rings
+  lt[1] = -1.0; lc[1] = vec4(0.0);
+  if (tR > 0.0 && rR > uRingRange.x && rR < 2.40) {
+    float span = uRingRange.y - uRingRange.x;
+    vec4 rt = uR < 1.0 ? ringTex(uR, gR) : vec4(0.0);
+    float th = atan(pR.x, pR.z);
+    float dr = max(abs(gR.x), abs(gR.y)) * span;
+    float tF = fRing(rR, th, dr);
+    float tau = rt.a + tF;
+    if (tau > 1e-4) {
+      float phaseCos = dot(rd, uSun);                // 1: looking towards the Sun (dust glows)
+      vec3 alb = (rt.rgb * rt.a + vec3(0.62, 0.59, 0.56) * tF * (1.0 + 18.0 * pow(max(phaseCos, 0.0), 12.0))) / tau;
+      float spk = spokes(rR, th);
+      alb *= 1.0 + spk * mix(-0.35, 2.0, smoothstep(0.2, 0.9, phaseCos));
+      float mu = max(abs(rd.y), 1e-4), mu0 = max(abs(uSun.y), 1e-4);
+      float S;
+      if (uCamPos.y * uSun.y > 0.0) {
+        S = mu0 / (mu + mu0) * (1.0 - exp(-tau * (1.0 / mu + 1.0 / mu0)));        // lit face
+      } else {
+        float dm = mu - mu0;                                                        // through the rings
+        S = abs(dm) > 1e-3 ? mu0 * (exp(-tau / mu) - exp(-tau / mu0)) / dm : tau * mu0 / (mu * mu) * exp(-tau / mu);
+      }
+      float lit = planetShadow(pR, 0.003 + tR * pxa) * moonShadow(pR, tR * pxa);
+      vec3 rcol = alb * RING_GAIN * S * lit;
+      // a little light from the planet on the parts of the rings that face its day side
+      rcol += alb * 0.006 * (1.0 - exp(-tau / mu)) * smoothstep(0.0, 1.0, dot(normalize(-pR), -uSun) + 0.5) / (rR * rR);
+      float alpha = 1.0 - exp(-tau / mu);
+      lt[1] = tR;
+      lc[1] = vec4(rcol, alpha);
+    }
+  }
+
+  // moons
+  for (int k = 0; k < NM; k++) {
+    lt[k + 2] = -1.0; lc[k + 2] = vec4(0.0);
+    vec3 m = uMoon[k].xyz - uCamPos;
+    float tm = dot(m, rd);
+    if (tm <= 0.0) continue;
+    float rm = uMoon[k].w;
+    vec3 off = rd * tm - m;                          // from the moon's center to the ray
+    float dm = length(off);
+    float px = tm * pxa;
+    float re = max(rm, 0.7 * px);                    // at least a pixel wide, with the same light
+    float cov = clamp((re - dm) / px + 0.5, 0.0, 1.0) * (rm * rm) / (re * re);
+    if (cov <= 0.0) continue;
+    vec3 nm = normalize(off - rd * sqrt(max(re * re - dm * dm, 0.0)));
+    float lam = max(dot(nm, uSun), 0.0);
+    float ph = acos(clamp(dot(V, uSun), -1.0, 1.0)); // phase angle: lit fraction of a tiny disk
+    float lamInt = (sin(ph) + (PI - ph) * cos(ph)) / PI;
+    float lit = mix(lam, lamInt, smoothstep(1.5, 4.0, px / rm)) * uMoonC[k].a;
+    lt[k + 2] = tm;
+    lc[k + 2] = vec4(uMoonC[k].rgb * lit * cov, cov);
+  }
+
+  // sort by distance, farthest first, then composite
+  for (int i = 1; i < NM + 2; i++) {
+    for (int j = i; j > 0; j--) {
+      if (lt[j] > lt[j - 1]) {
+        float t = lt[j]; lt[j] = lt[j - 1]; lt[j - 1] = t;
+        vec4 v = lc[j]; lc[j] = lc[j - 1]; lc[j - 1] = v;
+      }
+    }
+  }
+  for (int i = 0; i < NM + 2; i++) {
+    if (lt[i] < 0.0) continue;
+    col = col * (1.0 - lc[i].a) + lc[i].rgb;
+  }
+
+  col = aces(col * uExposure);
+  vec2 qv = vUv - 0.5;
+  qv.x *= uAspect;
+  col *= mix(1.0, smoothstep(1.2, 0.3, length(qv)), 0.25);
+  col = pow(col, vec3(1.0 / 2.2));
+  col += (hash13(vec3(gl_FragCoord.xy, fract(uTime) * 917.0)) - 0.5) / 255.0;
+  fragColor = vec4(col * uFade, 1.0);
+}`;
+
+// Final pass, at screen resolution: upscale the scene + photographic grain
+const POST_FS = `#version 300 es
+precision highp float;
+in vec2 vUv;
+out vec4 fragColor;
+uniform sampler2D uScene;
+uniform float uGrain, uSeed, uPx;
+float hash13(vec3 p) {
+  p = fract(p * 0.1031);
+  p += dot(p, p.zyx + 31.32);
+  return fract((p.x + p.y) * p.z);
+}
+float vgrain(vec2 p, float s) {
+  vec2 i = floor(p), f = fract(p);
+  f = f * f * (3.0 - 2.0 * f);
+  return mix(mix(hash13(vec3(i, s)), hash13(vec3(i + vec2(1, 0), s)), f.x),
+             mix(hash13(vec3(i + vec2(0, 1), s)), hash13(vec3(i + vec2(1, 1), s)), f.x), f.y);
+}
+void main() {
+  vec3 col = texture(uScene, vUv).rgb;
+  vec2 p = gl_FragCoord.xy / (1.25 * uPx);
+  float nL = (vgrain(p, uSeed) - 0.5) * 1.6 + (hash13(vec3(gl_FragCoord.xy, uSeed + 5.3)) - 0.5) * 0.7;
+  vec3 nC = vec3(vgrain(p * 0.8, uSeed + 11.1), vgrain(p * 0.8, uSeed + 23.7), vgrain(p * 0.8, uSeed + 37.9)) - 0.5;
+  vec3 n = vec3(nL) + nC * 0.45;
+  float l = dot(col, vec3(0.2126, 0.7152, 0.0722));
+  float amp = uGrain * (0.006 + 0.09 * l * (1.0 - l));
+  fragColor = vec4(max(col + n * amp, 0.0), 1.0);
+}`;
+
+function compile(type, src) {
+  const s = gl.createShader(type);
+  gl.shaderSource(s, src);
+  gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+  return s;
+}
+function program(fs) {
+  const p = gl.createProgram();
+  gl.attachShader(p, compile(gl.VERTEX_SHADER, VS));
+  gl.attachShader(p, compile(gl.FRAGMENT_SHADER, fs));
+  gl.bindAttribLocation(p, 0, 'aPos');
+  gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+  const u = {};
+  const n = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS);
+  for (let i = 0; i < n; i++) {
+    const name = gl.getActiveUniform(p, i).name.replace(/\[0\]$/, '');
+    u[name] = gl.getUniformLocation(p, name);
+  }
+  return { p, u };
+}
+
+let progVel, progInit, progAdv, progScene, progPost;
+try {
+  progVel = program(VEL_FS);
+  progInit = program(INIT_FS);
+  progAdv = program(ADV_FS);
+  progScene = program(SCENE_FS);
+  progPost = program(POST_FS);
+} catch (e) {
+  console.error(e);
+  fail();
+  return;
+}
+
+const vao = gl.createVertexArray();
+gl.bindVertexArray(vao);
+gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+gl.enableVertexAttribArray(0);
+gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+
+// ---------------------------------------------------------------------------
+// Textures
+// ---------------------------------------------------------------------------
+function makeTex(w, h, internal, levels, wrapS) {
+  const tex = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, tex);
+  gl.texStorage2D(gl.TEXTURE_2D, levels, internal, w, h);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, levels > 1 ? gl.LINEAR_MIPMAP_LINEAR : gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, wrapS);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  return tex;
+}
+function makeFB(tex) {
+  const fb = gl.createFramebuffer();
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+  return fb;
+}
+function makeProfile(data) {
+  const tex = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, tex);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, PROF_N, 1, 0, gl.RGBA, gl.FLOAT, data);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  return tex;
+}
+
+const maxTex = gl.getParameter(gl.MAX_TEXTURE_SIZE);
+const bigScreen = Math.max(screen.width, screen.height) * (window.devicePixelRatio || 1) >= 1600;
+const simParam = parseInt(params.get('sim'), 10);
+const SIM_FORCED = [512, 1024, 2048, 4096].includes(simParam) && simParam <= maxTex;
+// grid width: 4096 on large screens (2048 if the GPU turns out too slow, see the warm-up),
+// 2048 on small screens
+let SIM_W = SIM_FORCED ? simParam : (bigScreen && maxTex >= 8192 ? 4096 : 2048);
+let SIM_H, VEL_W, VEL_H, state = [], velTex = null, velFB = null, cur = 0;
+
+// How does this GPU store a float into a half-float target: rounded to nearest, or truncated?
+// Write 1 + 0.75 step and read it back.
+const ROUND_OFFSET = (() => {
+  const P = program(`#version 300 es
+precision highp float;
+out vec4 fragColor;
+void main() { fragColor = vec4(1.0 + 0.75 / 1024.0); }`);
+  const tex = makeTex(1, 1, gl.RGBA16F, 1, gl.CLAMP_TO_EDGE), fb = makeFB(tex);
+  gl.viewport(0, 0, 1, 1);
+  gl.useProgram(P.p);
+  gl.bindVertexArray(vao);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+  const px = new Float32Array(4);
+  gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.FLOAT, px);
+  gl.deleteFramebuffer(fb); gl.deleteTexture(tex); gl.deleteProgram(P.p);
+  return px[0] > 1.0005 ? 0.5 : 0.0;
+})();
+
+const texProfA = makeProfile(profA), texProfB = makeProfile(profB);
+
+const texRing = (() => {
+  const levels = ringLevels(maxTex);
+  const tex = makeTex(levels[0][1], 1, gl.RGBA16F, levels.length, gl.CLAMP_TO_EDGE);
+  levels.forEach(([data, w], i) => gl.texSubImage2D(gl.TEXTURE_2D, i, 0, 0, w, 1, gl.RGBA, gl.FLOAT, data));
+  return tex;
+})();
+
+function allocSim(w) {
+  for (const o of state) { gl.deleteTexture(o.tex); gl.deleteFramebuffer(o.fb); }
+  if (velTex) { gl.deleteTexture(velTex); gl.deleteFramebuffer(velFB); }
+  SIM_W = w; SIM_H = w / 2; VEL_W = w / 2; VEL_H = w / 4;
+  state = [0, 1].map(() => {
+    const tex = makeTex(SIM_W, SIM_H, gl.RGBA16F, Math.log2(SIM_W) + 1, gl.REPEAT);
+    return { tex, fb: makeFB(tex) };
+  });
+  velTex = makeTex(VEL_W, VEL_H, gl.RG16F, 1, gl.REPEAT);
+  velFB = makeFB(velTex);
+  cur = 0;
+  return gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
+}
+if (!allocSim(SIM_W)) { fail(); return; }
+
+// storm and event data for the shaders
+const vo = new Float32Array(NV * 4), vs = new Float32Array(NV * 4), vc = new Float32Array(NV * 4);
+const ev = new Float32Array(NE * 4), ec = new Float32Array(NE * 4);
+const events = [];
+let simTime = 0, stepCount = 0, ribbon = 0;
+
+function rand(a, b) { return a + Math.random() * (b - a); }
+function wrapLon(x) { return x - 2 * Math.PI * Math.floor((x + Math.PI) / (2 * Math.PI)); }
+
+function updateStorms(dt) {
+  // storms drift with the wind at their latitude
+  for (const v of VORTICES) if (!v.fixed) v.lon = wrapLon(v.lon + jetAt(v.lat) * JET * dt / Math.cos(v.lat));
+  ribbon = (ribbon + RIBBON_RATE * dt) % (2 * Math.PI);
+  // events: age, drift, birth
+  for (let i = events.length - 1; i >= 0; i--) {
+    const e = events[i];
+    e.age += dt;
+    if (e.age >= e.life) { events.splice(i, 1); continue; }
+    e.lon = wrapLon(e.lon + jetAt(e.lat) * JET * dt / Math.cos(e.lat));
+  }
+  for (const type of EVENTS) {
+    if (events.length >= NE || Math.random() > type.rate * dt) continue;
+    const band = type.lat[Math.floor(Math.random() * type.lat.length)];
+    const lat = rand(band[0], band[1]) * DEG;
+    events.push({ lon: rand(-Math.PI, Math.PI), lat, rad: rand(type.rad[0], type.rad[1]) * DEG,
+      life: rand(type.life[0], type.life[1]), age: 0, str: type.str, col: type.colLin, h: type.h });
+  }
+}
+function packStorms() {
+  VORTICES.forEach((v, i) => {
+    vo.set([v.lon, v.lat, v.a, v.b], i * 4);
+    vs.set([v.S, v.rate, v.h > 0.8 ? 1 : 0, 0], i * 4);
+    vc.set([...v.col, v.h], i * 4);
+  });
+  events.forEach((e, i) => {
+    ev.set([e.lon, e.lat, e.rad, e.str * Math.sin(Math.PI * e.age / e.life)], i * 4);
+    ec.set([...e.col, e.h], i * 4);
+  });
+}
+function bindProfiles(P) {
+  gl.activeTexture(gl.TEXTURE2);
+  gl.bindTexture(gl.TEXTURE_2D, texProfA);
+  gl.uniform1i(P.u.uProfA, 2);
+  gl.activeTexture(gl.TEXTURE3);
+  gl.bindTexture(gl.TEXTURE_2D, texProfB);
+  gl.uniform1i(P.u.uProfB, 3);
+  gl.activeTexture(gl.TEXTURE0);
+  gl.uniform1f(P.u.uRibbon, ribbon);
+}
+
+function initState() {
+  packStorms();
+  gl.useProgram(progInit.p);
+  bindProfiles(progInit);
+  gl.uniform2f(progInit.u.uRes, SIM_W, SIM_H);
+  gl.uniform4fv(progInit.u.uVo, vo);
+  gl.uniform4fv(progInit.u.uVc, vc);
+  gl.uniform1i(progInit.u.uNV, VORTICES.length);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, state[cur].fb);
+  gl.viewport(0, 0, SIM_W, SIM_H);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+}
+
+function simStep(dt) {
+  updateStorms(dt);
+  packStorms();
+  simTime += dt;
+
+  gl.useProgram(progVel.p);
+  bindProfiles(progVel);
+  gl.uniform2f(progVel.u.uRes, VEL_W, VEL_H);
+  gl.uniform1f(progVel.u.uTime, simTime);
+  gl.uniform1f(progVel.u.uJet, JET);
+  gl.uniform4fv(progVel.u.uVo, vo);
+  gl.uniform4fv(progVel.u.uVs, vs);
+  gl.uniform1i(progVel.u.uNV, VORTICES.length);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, velFB);
+  gl.viewport(0, 0, VEL_W, VEL_H);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+  gl.useProgram(progAdv.p);
+  bindProfiles(progAdv);
+  gl.activeTexture(gl.TEXTURE0);
+  gl.bindTexture(gl.TEXTURE_2D, state[cur].tex);
+  gl.uniform1i(progAdv.u.uState, 0);
+  gl.activeTexture(gl.TEXTURE1);
+  gl.bindTexture(gl.TEXTURE_2D, velTex);
+  gl.uniform1i(progAdv.u.uVel, 1);
+  gl.activeTexture(gl.TEXTURE0);
+  gl.uniform2f(progAdv.u.uRes, SIM_W, SIM_H);
+  gl.uniform1f(progAdv.u.uDt, dt);
+  gl.uniform1f(progAdv.u.uTau, 360);
+  gl.uniform1f(progAdv.u.uTime, simTime);
+  gl.uniform1ui(progAdv.u.uStep, stepCount++);
+  gl.uniform1f(progAdv.u.uRound, ROUND_OFFSET);
+  gl.uniform4fv(progAdv.u.uVo, vo);
+  gl.uniform4fv(progAdv.u.uVs, vs);
+  gl.uniform4fv(progAdv.u.uVc, vc);
+  gl.uniform1i(progAdv.u.uNV, VORTICES.length);
+  gl.uniform4fv(progAdv.u.uEv, ev);
+  gl.uniform4fv(progAdv.u.uEc, ec);
+  gl.uniform1i(progAdv.u.uNE, events.length);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, state[1 - cur].fb);
+  gl.viewport(0, 0, SIM_W, SIM_H);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+  cur = 1 - cur;
+}
+function finishSteps() {
+  gl.bindTexture(gl.TEXTURE_2D, state[cur].tex);
+  gl.generateMipmap(gl.TEXTURE_2D);
+}
+
+// ---------------------------------------------------------------------------
+// Render target (adaptive resolution, then upscaled to screen size)
+// ---------------------------------------------------------------------------
+let target = null, sceneW = 0, sceneH = 0;
+let renderScale = Number.isFinite(forcedQ) ? Math.max(0.2, Math.min(1, forcedQ)) : 0.85;
+
+function buildTarget() {
+  const w = Math.max(16, Math.round(canvas.width * renderScale));
+  const h = Math.max(16, Math.round(canvas.height * renderScale));
+  if (target && w === sceneW && h === sceneH) return;
+  if (target) { gl.deleteTexture(target.tex); gl.deleteFramebuffer(target.fb); }
+  sceneW = w; sceneH = h;
+  const tex = makeTex(w, h, gl.RGBA8, 1, gl.CLAMP_TO_EDGE);
+  target = { tex, fb: makeFB(tex) };
+}
+
+let cssW = 0, cssH = 0;
+function resize() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const w = window.innerWidth, h = window.innerHeight;
+  if (w === cssW && h === cssH && canvas.width === Math.round(w * dpr)) return;
+  cssW = w; cssH = h;
+  canvas.width = Math.round(w * dpr);
+  canvas.height = Math.round(h * dpr);
+  buildTarget();
+}
+
+// ---------------------------------------------------------------------------
+// Camera: orbits the planet (drag), zoom (wheel / pinch). Frame of the planet: pole +y, rings in
+// the xz plane, not spinning; the spin is applied as a longitude offset in the shader. As in the
+// photo, the view is rolled so that the rings lie along the screen's diagonal.
+// ---------------------------------------------------------------------------
+const v3 = {
+  add: (a, b) => [a[0] + b[0], a[1] + b[1], a[2] + b[2]],
+  mul: (a, s) => [a[0] * s, a[1] * s, a[2] * s],
+  cross: (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]],
+  dot: (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2],
+  norm: a => { const l = Math.hypot(a[0], a[1], a[2]) || 1; return [a[0] / l, a[1] / l, a[2] / l]; }
+};
+const D0 = 40;                    // camera distance at zoom 1 (equatorial radius = 1): far, little perspective
+const RING_TIP = 2.33 / 0.97;     // the ends of the rings reach 97 % of the half-diagonal
+const SUBOBS = 10.5 * DEG;        // the rings are open by 10.5°, as in the photo
+const SUN_EL = 6 * DEG;           // Sun 6° above the ring plane, on the camera's side…
+const SUN_AZ = -22 * DEG;         // …and a little to the left: the planet's shadow falls on the rings behind it, to the right
+const SUN = v3.norm([Math.sin(SUN_AZ) * Math.cos(SUN_EL), Math.sin(SUN_EL), Math.cos(SUN_AZ) * Math.cos(SUN_EL)]);
+const OMEGA_S = 2 * Math.PI / ROT_PERIOD;   // rad/s: the planet's spin
+
+const view = { yaw: 0, pitch: SUBOBS, zoom: 1, zoomS: 1, vyaw: 0, vpitch: 0 };
+const cam = { pos: [0, 0, D0], fwd: [0, 0, -1], right: [1, 0, 0], up: [0, 1, 0], tanF: 0.1, aspect: 1, roll: 0 };
+
+function updateCamera(dt) {
+  if (!dragging) {
+    view.yaw += view.vyaw * dt;
+    view.pitch += view.vpitch * dt;
+    const k = Math.exp(-dt * 3);
+    view.vyaw *= k; view.vpitch *= k;
+  }
+  view.pitch = Math.max(-1.45, Math.min(1.45, view.pitch));
+  view.zoomS += (view.zoom - view.zoomS) * (1 - Math.exp(-dt * 8));
+  const D = 1 + (D0 - 1) / view.zoomS;
+  const cp = Math.cos(view.pitch);
+  const pos = [cp * Math.sin(view.yaw) * D, Math.sin(view.pitch) * D, cp * Math.cos(view.yaw) * D];
+  const fwd = v3.norm(v3.mul(pos, -1));
+  const right0 = v3.norm(v3.cross(fwd, [0, 1, 0]));
+  const up0 = v3.cross(right0, fwd);
+  const aspect = cssW / cssH;
+  const roll = Math.atan2(1, aspect);           // the screen's diagonal
+  const cr = Math.cos(roll), sr = Math.sin(roll);
+  const right = v3.add(v3.mul(right0, cr), v3.mul(up0, sr));
+  const up = v3.add(v3.mul(right0, -sr), v3.mul(up0, cr));
+  const tanF = RING_TIP / (D0 * Math.hypot(aspect, 1));
+  Object.assign(cam, { pos, fwd, right, up, aspect, tanF, roll });
+}
+
+// pointer: one finger / mouse turns, two fingers zoom
+const pointers = new Map();
+let dragging = false, pinch0 = 0, zoom0 = 1, lastMove = 0;
+canvas.addEventListener('pointerdown', e => {
+  try { canvas.setPointerCapture(e.pointerId); } catch (err) { /* not an active pointer */ }
+  pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  dragging = true;
+  canvas.classList.add('drag');
+  view.vyaw = view.vpitch = 0;
+  if (pointers.size === 2) {
+    const [a, b] = [...pointers.values()];
+    pinch0 = Math.hypot(a.x - b.x, a.y - b.y); zoom0 = view.zoom;
+  }
+});
+canvas.addEventListener('pointermove', e => {
+  const p = pointers.get(e.pointerId);
+  if (!p) return;
+  const dx = e.clientX - p.x, dy = e.clientY - p.y;
+  p.x = e.clientX; p.y = e.clientY;
+  if (pointers.size === 1) {
+    // the drag, in the frame of the (unrolled) camera
+    const cr = Math.cos(cam.roll), sr = Math.sin(cam.roll);
+    const ux = dx * cr + dy * sr, uy = -dx * sr + dy * cr;
+    const k = Math.PI / (0.9 * Math.min(cssW, cssH)) / view.zoomS;
+    view.yaw -= ux * k;
+    view.pitch += uy * k;
+    const now = performance.now(), dts = Math.max(8, now - lastMove) / 1000;
+    lastMove = now;
+    view.vyaw = -ux * k / dts * 0.5 + view.vyaw * 0.5;
+    view.vpitch = uy * k / dts * 0.5 + view.vpitch * 0.5;
+  } else if (pointers.size === 2 && pinch0 > 0) {
+    const [a, b] = [...pointers.values()];
+    setZoom(zoom0 * Math.hypot(a.x - b.x, a.y - b.y) / pinch0);
+  }
+});
+function endPointer(e) {
+  pointers.delete(e.pointerId);
+  if (pointers.size === 0) {
+    dragging = false;
+    canvas.classList.remove('drag');
+    if (performance.now() - lastMove > 80) view.vyaw = view.vpitch = 0;
+  }
+  pinch0 = 0;
+}
+canvas.addEventListener('pointerup', endPointer);
+canvas.addEventListener('pointercancel', endPointer);
+function setZoom(z) { view.zoom = Math.max(0.4, Math.min(3, z)); }
+canvas.addEventListener('wheel', e => {
+  e.preventDefault();
+  setZoom(view.zoom * Math.exp(-e.deltaY * (e.deltaMode === 1 ? 0.05 : 0.0015)));
+}, { passive: false });
+window.addEventListener('dblclick', () => {
+  if (!document.fullscreenElement) document.documentElement.requestFullscreen?.().catch(() => {});
+  else document.exitFullscreen?.();
+});
+
+// ---------------------------------------------------------------------------
+// Moons and spokes
+// ---------------------------------------------------------------------------
+const moonPos = new Float32Array(NM * 4), moonCol = new Float32Array(NM * 4);
+function updateMoons(t) {
+  MOONS.forEach((m, i) => {
+    const th = m.th + 2 * Math.PI * SPEED * t / (m.P * HOUR);
+    const p = [m.a * Math.sin(th), 0, m.a * Math.cos(th)];
+    // in Saturn's shadow? (a cylinder behind the planet, squashed like it)
+    const along = v3.dot(p, SUN);
+    const perp = v3.add(p, v3.mul(SUN, -along));
+    const pr = Math.hypot(perp[0], perp[1] / 0.902, perp[2]);
+    const lit = along > 0 ? 1 : smoothstep(1 - m.r, 1 + m.r, pr);
+    moonPos.set([...p, m.r], i * 4);
+    moonCol.set([...m.colLin, lit], i * 4);
+  });
+}
+
+// Spokes appear on the "morning" side of the rings, where the particles come out of the
+// planet's shadow, and fade within a few hours.
+const spokes = [], spokeData = new Float32Array(NS * 4);
+const SHADOW_TH = Math.atan2(-SUN[0], -SUN[2]);
+function updateSpokes(t, dt) {
+  for (let i = spokes.length - 1; i >= 0; i--) if ((t - spokes[i].born) * SPEED > spokes[i].life) spokes.splice(i, 1);
+  if (spokes.length < NS && Math.random() < dt * 0.12 * SPEED) {
+    // th: angle where it was born (then its dust orbits); life in s of Saturn time
+    spokes.push({ th: SHADOW_TH + rand(0.5, 1.6), born: t, life: rand(90, 220), str: rand(0.25, 0.6) });
+  }
+  spokes.forEach((s, i) => spokeData.set([s.th, (t - s.born) * SPEED, s.life, s.str], i * 4));
+}
+
+// ---------------------------------------------------------------------------
+// Render loop
+// ---------------------------------------------------------------------------
+const SIM_DT = 0.125;             // simulation step (s of simulated time)
+const WARM_DT = 0.5;
+let warmLeft = WARM, warmTotal = WARM, warmFrames = 0, warmMs = 0;
+let simAcc = 0, readyAt = -1, startAt = 0, lastT = 0;
+let frames = 0, accTime = 0, lastNow = 0, lastAdjust = 0, frameCount = 0;
+const loading = document.getElementById('loading');
+
+initState();
+// a few spokes already there at the start
+for (let i = 0; i < 6; i++) {
+  const age = rand(0, 120);
+  spokes.push({ th: SHADOW_TH + rand(0.3, 1.2), born: T_OFFSET - age / SPEED, life: age + rand(40, 120), str: rand(0.25, 0.55) });
+}
+
+function adaptQuality(now, dtMs) {
+  if (Number.isFinite(forcedQ)) return;
+  frames++; accTime += dtMs;
+  if (now - lastAdjust < 1500 || frames < 20) return;
+  const avg = accTime / frames;
+  frames = 0; accTime = 0; lastAdjust = now;
+  if (avg > 24 && renderScale > 0.4) { renderScale = Math.max(0.4, renderScale * 0.85); buildTarget(); }
+  else if (avg < 17.5 && renderScale < 1) { renderScale = Math.min(1, renderScale * 1.06); buildTarget(); }
+}
+
+function frame(now) {
+  requestAnimationFrame(frame);
+  resize();
+  const dtMs = lastNow ? Math.min(now - lastNow, 100) : 16;
+  lastNow = now;
+  if (document.hidden) return;
+  gl.bindVertexArray(vao);
+
+  // spin up the atmosphere before showing it (a few steps per frame)
+  if (warmLeft > 0) {
+    // too slow for the large grid (first frames of the warm-up)? start again on a smaller one
+    warmFrames++;
+    if (warmFrames > 2 && warmFrames <= 8) warmMs += dtMs;
+    if (warmFrames === 8 && warmMs / 6 > 160 && SIM_W > 2048 && !SIM_FORCED) {
+      allocSim(2048);
+      events.length = 0;
+      initState();
+      warmLeft = WARM;
+    }
+    for (let i = 0; i < 24 && warmLeft > 0; i++) { simStep(WARM_DT); warmLeft -= WARM_DT; }
+    finishSteps();
+    loading.textContent = `Simulating Saturn's atmosphere… ${Math.round(100 * (1 - warmLeft / warmTotal))} %`;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.viewport(0, 0, canvas.width, canvas.height);
+    gl.clearColor(0, 0, 0, 1);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    if (warmLeft <= 0) { readyAt = now; startAt = now; loading.hidden = true; }
+    return;
+  }
+  if (readyAt < 0) { readyAt = startAt = now; loading.hidden = true; }
+  if (now - readyAt > 3000) adaptQuality(now, dtMs);
+
+  // simulation: fixed steps (at most 3 per frame)
+  simAcc += dtMs / 1000 * FLOW;
+  let n = 0;
+  while (simAcc >= SIM_DT && n < 3) { simStep(SIM_DT); simAcc -= SIM_DT; n++; }
+  if (n === 3) simAcc = 0;
+  if (n) finishSteps();
+
+  const t = (now - startAt) * 0.001 + T_OFFSET;
+  updateCamera(dtMs / 1000);
+  updateMoons(t);
+  updateSpokes(t, Math.max(0, t - lastT));
+  lastT = t;
+
+  gl.useProgram(progScene.p);
+  const U = progScene.u;
+  bindProfiles(progScene);
+  gl.activeTexture(gl.TEXTURE0);
+  gl.bindTexture(gl.TEXTURE_2D, state[cur].tex);
+  gl.uniform1i(U.uState, 0);
+  gl.activeTexture(gl.TEXTURE1);
+  gl.bindTexture(gl.TEXTURE_2D, velTex);
+  gl.uniform1i(U.uVel, 1);
+  gl.activeTexture(gl.TEXTURE4);
+  gl.bindTexture(gl.TEXTURE_2D, texRing);
+  gl.uniform1i(U.uRing, 4);
+  gl.activeTexture(gl.TEXTURE0);
+  gl.uniform3fv(U.uCamPos, cam.pos);
+  gl.uniform3fv(U.uCamRight, cam.right);
+  gl.uniform3fv(U.uCamUp, cam.up);
+  gl.uniform3fv(U.uCamFwd, cam.fwd);
+  gl.uniform3fv(U.uSun, SUN);
+  gl.uniform1f(U.uTanF, cam.tanF);
+  gl.uniform1f(U.uAspect, cam.aspect);
+  gl.uniform1f(U.uSpin, OMEGA_S * SPEED * t);
+  gl.uniform1f(U.uOmS, OMEGA_S);
+  gl.uniform1f(U.uRingT, t * SPEED);
+  gl.uniform1f(U.uExposure, EXPOSURE);
+  gl.uniform1f(U.uTime, t);
+  gl.uniform1f(U.uSimTime, simTime + simAcc);
+  gl.uniform2f(U.uRes, sceneW, sceneH);
+  gl.uniform2f(U.uSimRes, SIM_W, SIM_H);
+  gl.uniform2f(U.uRingRange, RING_IN / RS, RING_OUT / RS);
+  gl.uniform4fv(U.uMoon, moonPos);
+  gl.uniform4fv(U.uMoonC, moonCol);
+  gl.uniform4fv(U.uSpoke, spokeData);
+  gl.uniform1i(U.uNS, spokes.length);
+  const fade = Math.min(1, (now - readyAt) / 2000);
+  gl.uniform1f(U.uFade, fade * fade * (3 - 2 * fade));
+  gl.bindFramebuffer(gl.FRAMEBUFFER, target.fb);
+  gl.viewport(0, 0, sceneW, sceneH);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  gl.viewport(0, 0, canvas.width, canvas.height);
+  gl.useProgram(progPost.p);
+  gl.activeTexture(gl.TEXTURE0);
+  gl.bindTexture(gl.TEXTURE_2D, target.tex);
+  gl.uniform1i(progPost.u.uScene, 0);
+  gl.uniform1f(progPost.u.uGrain, GRAIN);
+  gl.uniform1f(progPost.u.uSeed, (frameCount++ % 4096) * 1.618);
+  gl.uniform1f(progPost.u.uPx, canvas.width / Math.max(cssW, 1));
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+}
+
+resize();
+requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
