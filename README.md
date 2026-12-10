@@ -1,4 +1,4 @@
-# WebGL Experiments 🕳️🌍
+# WebGL Experiments 🕳️🌍🪐
 
 Real-time renderings in the browser, published on GitHub Pages. The home page (`index.html`)
 lists all the experiments.
@@ -12,6 +12,8 @@ standalone page (`index.html`) with its home-page thumbnail (`thumbnail.jpg`, 80
 | [`black-hole/qwen4/`](black-hole/qwen4/) | Black hole, first and simpler version |
 | [`earth/opus55/`](earth/opus55/) | The Earth seen from low orbit |
 | `earth/reference.png` | Reference photo for the Earth's framing and lighting |
+| [`jupiter/opus55/`](jupiter/opus55/) | Jupiter, with its atmosphere simulated in real time |
+| `jupiter/reference.png` | Reference photo for Jupiter's colors and lighting (Voyager 1, NASA) |
 
 To add an experiment or a version: create a folder with its `index.html` and `thumbnail.jpg`,
 then add a card to the root `index.html`, in the experiment's section (one section per
@@ -82,6 +84,44 @@ The Earth seen from orbit, slowly rotating (one turn every 30 minutes), rendered
 The images do not load when the file is opened directly (`file://`): it has to be served by a
 web server (GitHub Pages, or `python -m http.server` locally, see below).
 
+## Jupiter (`jupiter/opus55/`)
+
+Jupiter's atmosphere simulated on the graphics card and rendered in real time with WebGL2.
+Procedural: no textures, a single file.
+
+- **Simulation**: the cloud colors (and cloud height) live on a longitude/latitude grid
+  (4096 × 2048, or 2048 × 1024 if the GPU is slower or the screen small) and are carried by the
+  winds at every step (semi-Lagrangian advection, Catmull-Rom resampling without overshoot).
+  The winds are the zonal jets (alternating, with the strongest at 24°N, as on Jupiter) plus
+  the curl of a streamfunction: evolving eddies, stretched along the bands, and the storms. The
+  winds are about a hundred times faster than the real ones, so the clouds visibly flow.
+- **Storms**: the Great Red Spot and the white ovals are anticyclones sitting in the
+  anticyclonic shear of the zones, with a calm core and a fast collar; brown barges and spots
+  are cyclones. They drift with the wind at their latitude.
+- **Events**: convective plumes on the edge of the North Equatorial Belt, dark "hot spots",
+  white outbreaks in the turbulent wake west of the Red Spot, small storms in the zones. The
+  shear then stretches them into streaks and festoons.
+- **Bands**: zone and belt colors sampled from the Voyager 1 photo (`jupiter/reference.png`),
+  towards which the simulation slowly relaxes.
+- **Rendering**: oblate planet (6.5 % flattening), Minnaert limb darkening, sun about 30° to the
+  right as in the photo, bluish high haze towards the poles and the limb, slight relief from the
+  cloud height, ACES tone mapping and photographic grain. Close up, the grid is magnified with a
+  sharp filter and finer filaments, carried by the same winds, are added.
+- **Interaction**: drag to turn around the planet (including to the night side and the poles),
+  scroll or pinch to zoom, double-click for full screen. The planet turns once every
+  ~10 minutes (9 h 55 min, an hour per minute).
+- **Precision**: the grid is stored as half floats. Many GPUs truncate instead of rounding when
+  writing them, which would make the colors fade and drift over the minutes; the page detects
+  how the GPU rounds and uses unbiased stochastic rounding.
+- **URL parameters**:
+  - `?speed=2`: the planet turns twice as fast;
+  - `?flow=2`: the atmosphere evolves twice as fast;
+  - `?sim=2048`: force the simulation grid width (512 to 4096);
+  - `?warm=600`: seconds of atmosphere simulated before the first image;
+  - `?q=0.7`: force the render resolution;
+  - `?t=120`: start 120 s further into the rotation;
+  - `?grain=0`: no grain (`?grain=2`: twice as strong).
+
 ## Publishing on GitHub Pages
 
 1. Push the repository to GitHub (`master` branch):
@@ -102,6 +142,7 @@ web server (GitHub Pages, or `python -m http.server` locally, see below).
    https://sebsebseb1982.github.io/space/black-hole/opus55/
    https://sebsebseb1982.github.io/space/black-hole/qwen4/
    https://sebsebseb1982.github.io/space/earth/opus55/
+   https://sebsebseb1982.github.io/space/jupiter/opus55/
    ```
 
 The `.nojekyll` file disables Jekyll processing, so the files are served as is.

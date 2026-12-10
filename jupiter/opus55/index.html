@@ -1,0 +1,1003 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Jupiter</title>
+<meta name="description" content="Jupiter's cloud bands, jets and storms simulated on the GPU and rendered in real time with WebGL2.">
+<meta name="theme-color" content="#000000">
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  canvas { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; cursor: grab; }
+  canvas.drag { cursor: grabbing; }
+  #msg {
+    position: fixed; inset: 0; display: grid; place-items: center; padding: 2rem;
+    color: #f0c9a6; font: 16px/1.5 system-ui, sans-serif; text-align: center;
+  }
+  #msg[hidden], #loading[hidden] { display: none; }
+  #loading {
+    position: fixed; left: 0; right: 0; bottom: 2rem; text-align: center;
+    color: rgba(240, 205, 170, 0.55); font: 14px/1.4 system-ui, sans-serif; letter-spacing: 0.05em;
+  }
+  #hint {
+    position: fixed; right: 0.6rem; bottom: 0.4rem; color: rgba(255, 255, 255, 0.28);
+    font: 10px/1.3 system-ui, sans-serif; pointer-events: none;
+  }
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+<div id="loading">Simulating Jupiter's atmosphere…</div>
+<div id="hint">Drag to turn · scroll or pinch to zoom · double-click for full screen</div>
+<div id="msg" hidden>Your browser does not support WebGL2 with float render targets,<br>which is required to simulate Jupiter.</div>
+
+<script>
+(() => {
+'use strict';
+
+// ---------------------------------------------------------------------------
+// Parameters
+//   ?speed=2     the planet turns twice as fast (one turn in ~10 min by default)
+//   ?flow=2      the atmosphere (jets, storms, eddies) evolves twice as fast
+//   ?q=0.5       force the render resolution (adaptive otherwise)
+//   ?sim=1024    simulation grid width (2048 by default, 1024 on small GPUs)
+//   ?warm=600    seconds of atmosphere simulated before the first image
+//   ?t=120       start 120 s further into the rotation
+//   ?grain=0     no photographic grain (?grain=2: twice as strong)
+// ---------------------------------------------------------------------------
+const params = new URLSearchParams(location.search);
+const num = (k, d) => { const v = parseFloat(params.get(k)); return Number.isFinite(v) ? v : d; };
+const forcedQ = parseFloat(params.get('q'));
+const SPEED = num('speed', 1);
+const FLOW = Math.max(0, num('flow', 1));
+const T_OFFSET = num('t', 0);
+const GRAIN = Math.max(0, num('grain', 1));
+const WARM = Math.max(0, num('warm', 600));
+const ROT_PERIOD = 595;          // s per turn: Jupiter's 9 h 55 min, with one hour played in one minute
+const EXPOSURE = 1.0;
+
+const canvas = document.getElementById('gl');
+const gl = canvas.getContext('webgl2', {
+  antialias: false, alpha: false, depth: false, stencil: false,
+  premultipliedAlpha: false, powerPreference: 'high-performance'
+});
+function fail(text) {
+  const m = document.getElementById('msg');
+  if (text) m.textContent = text;
+  m.hidden = false;
+  document.getElementById('loading').hidden = true;
+}
+if (!gl || !gl.getExtension('EXT_color_buffer_float')) { fail(); return; }
+gl.getExtension('OES_texture_float_linear');
+
+// ---------------------------------------------------------------------------
+// The planet, as profiles against latitude (deg): band colors, jets, turbulence
+// ---------------------------------------------------------------------------
+// Band colors (sRGB, sampled from the Voyager 1 photo in ../reference.png, corrected for limb
+// darkening) and cloud height (1: high white ammonia clouds, 0: deep, dark gaps).
+// Pairs of close points make the sharp edges between zones and belts.
+const BANDS = [
+  [-90, '#5c5856', 0.2], [-72, '#6b635e', 0.25], [-60, '#86756a', 0.3],
+  [-54, '#9c8677', 0.35], [-51, '#b5a090', 0.55], [-47, '#c2ab99', 0.6],   // SSTZ
+  [-44.5, '#a88b77', 0.35], [-40, '#aa8b75', 0.35],                       // SSTB
+  [-38.5, '#dcc3ae', 0.65], [-33, '#eed6c3', 0.75], [-30.5, '#d9b9a0', 0.55], // STZ
+  [-29.2, '#c09a81', 0.35], [-27.3, '#c79f84', 0.4],                      // STB
+  [-26, '#efd8c4', 0.75], [-21, '#f3ddca', 0.8], [-19.6, '#d9ae8e', 0.45], // STrZ
+  [-18.4, '#bd8c6d', 0.3], [-14, '#c8977a', 0.35], [-10, '#b8825f', 0.25], // SEB
+  [-7.6, '#a46c4c', 0.2],
+  [-6.6, '#e2a982', 0.55], [-3, '#edbb97', 0.65], [1, '#efc6a8', 0.7], [5, '#e5b696', 0.6], // EZ
+  [6.6, '#b98466', 0.3], [10, '#ad785a', 0.25], [14, '#ba876a', 0.3], [17, '#c99c80', 0.4], // NEB
+  [18.4, '#f4dbc5', 0.8], [22.6, '#fae4d2', 0.85], [23.8, '#d4b29b', 0.5], // NTrZ
+  [24.8, '#c09a82', 0.35], [28, '#c7a38b', 0.4],                          // NTB
+  [29.4, '#e6cdb8', 0.7], [34, '#e2c8b2', 0.65],                          // NTZ
+  [35.4, '#b9987f', 0.4], [39.4, '#b39279', 0.4],                         // NNTB
+  [41, '#cdb19c', 0.55], [45, '#c2a692', 0.5], [47.5, '#a68b78', 0.35],
+  [56, '#8e7a6c', 0.3], [70, '#6c645f', 0.25], [90, '#5c5856', 0.2]
+];
+// Zonal winds (relative units: 1 ≈ 0.004 rad/s, about a hundred times faster than the real ones
+// relative to the rotation, so that the clouds visibly flow). Prograde (east) jets on the poleward
+// edge of each zone, retrograde ones on the equatorward edge, as on Jupiter: the zones turn
+// anticyclonically, which is where the oval storms live.
+const JETS = [
+  [-90, 0], [-72, 0], [-62, 0.15], [-56, -0.15], [-53, -0.2], [-49, 0.35], [-43, -0.25],
+  [-39, 0.45], [-31, -0.3], [-27, 0.5], [-22.6, 0], [-19, -0.55], [-13, 0.05], [-7, 1.0],
+  [0, 0.6], [7, 1.0], [12.5, 0], [18, -0.35], [24, 1.3], [29, -0.3], [35, 0.5], [40, -0.25],
+  [45, 0.4], [50, -0.2], [56, 0.2], [62, -0.1], [72, 0], [90, 0]
+];
+// Strength of the small eddies (strongest in the belts and on the jets)
+const TURB = [
+  [-90, 0], [-74, 0], [-62, 0.55], [-52, 0.5], [-46, 0.35], [-40, 0.45], [-35, 0.25],
+  [-29, 0.5], [-24, 0.2], [-19, 0.8], [-13, 0.95], [-8, 0.9], [-4, 0.7], [0, 0.6], [4, 0.7],
+  [7, 1.0], [12, 0.9], [17, 0.8], [21, 0.25], [25, 0.55], [30, 0.35], [36, 0.5], [42, 0.45],
+  [50, 0.55], [62, 0.5], [74, 0], [90, 0]
+];
+const JET = 0.004;               // rad/s for a wind of 1
+
+const DEG = Math.PI / 180;
+const srgbToLin = c => c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+const hexLin = h => [1, 3, 5].map(i => srgbToLin(parseInt(h.slice(i, i + 2), 16) / 255));
+const smooth = x => x * x * (3 - 2 * x);
+// piecewise interpolation between control points, eased (no kinks in the winds)
+function profile(points, latDeg, get) {
+  let i = 0;
+  while (i < points.length - 2 && points[i + 1][0] < latDeg) i++;
+  const [l0] = points[i], [l1] = points[i + 1];
+  const s = smooth(Math.min(1, Math.max(0, (latDeg - l0) / (l1 - l0))));
+  const a = get(points[i]), b = get(points[i + 1]);
+  return a.map((v, k) => v + (b[k] - v) * s);
+}
+const bandsLin = BANDS.map(([l, hex, h]) => [l, hexLin(hex), h]);
+const jetAt = latRad => profile(JETS, latRad / DEG, p => [p[1]])[0];
+
+const PROF_N = 1024;
+const profA = new Float32Array(PROF_N * 4), profB = new Float32Array(PROF_N * 4);
+for (let i = 0; i < PROF_N; i++) {
+  const lat = ((i + 0.5) / PROF_N - 0.5) * 180;
+  const c = profile(bandsLin, lat, p => [...p[1], p[2]]);
+  profA.set(c, i * 4);
+  profB.set([profile(JETS, lat, p => [p[1]])[0], profile(TURB, lat, p => [p[1]])[0], 0, 0], i * 4);
+}
+
+// Long-lived storms. lon, lat: degrees; a, b: semi-axes (degrees of arc, east and north);
+// v: peak wind (relative units), negative = counterclockwise seen with north up (anticyclones of
+// the south, cyclones of the north); rate: how fast the core keeps its color (1/s).
+const VORTICES = [
+  { lon: 0, lat: -22.6, a: 9.5, b: 5.2, v: -1.8, col: '#b9694b', h: 0.85, rate: 0.02 },   // Great Red Spot
+  { lon: 75, lat: -34.6, a: 4.2, b: 2.6, v: -1.1, col: '#f6eee6', h: 0.95, rate: 0.08 },   // white ovals
+  { lon: 128, lat: -34.6, a: 3.6, b: 2.4, v: -1.1, col: '#f4ebe2', h: 0.95, rate: 0.08 },
+  { lon: 215, lat: -34.6, a: 4.0, b: 2.5, v: -1.1, col: '#f6eee6', h: 0.95, rate: 0.08 },
+  { lon: 18, lat: -45.6, a: 2.2, b: 1.5, v: -0.9, col: '#ece2d8', h: 0.9, rate: 0.08 },
+  { lon: 52, lat: -45.6, a: 1.8, b: 1.3, v: -0.9, col: '#ece2d8', h: 0.9, rate: 0.08 },
+  { lon: 105, lat: -45.6, a: 2.4, b: 1.6, v: -0.9, col: '#ece2d8', h: 0.9, rate: 0.08 },
+  { lon: 175, lat: -45.6, a: 2.0, b: 1.4, v: -0.9, col: '#ece2d8', h: 0.9, rate: 0.08 },
+  { lon: 262, lat: -45.6, a: 2.2, b: 1.5, v: -0.9, col: '#ece2d8', h: 0.9, rate: 0.08 },
+  { lon: 318, lat: -45.6, a: 1.7, b: 1.2, v: -0.9, col: '#ece2d8', h: 0.9, rate: 0.08 },
+  { lon: 40, lat: 12.5, a: 3.2, b: 1.5, v: -0.9, col: '#87513a', h: 0.15, rate: 0.06 },    // brown barges
+  { lon: 188, lat: 12.5, a: 2.6, b: 1.3, v: -0.9, col: '#8c573e', h: 0.15, rate: 0.06 },
+  { lon: -20, lat: 37.6, a: 1.8, b: 1.2, v: -0.8, col: '#9a6547', h: 0.2, rate: 0.06 },    // dark spots
+  { lon: 12, lat: 37.6, a: 1.5, b: 1.0, v: -0.8, col: '#9a6547', h: 0.2, rate: 0.06 },
+  { lon: 60, lat: 37.6, a: 1.7, b: 1.1, v: -0.8, col: '#966145', h: 0.2, rate: 0.06 },
+  { lon: 230, lat: 37.6, a: 1.6, b: 1.1, v: -0.8, col: '#9a6547', h: 0.2, rate: 0.06 },
+  { lon: 300, lat: 32.2, a: 2.5, b: 1.6, v: 1.0, col: '#f2e6da', h: 0.9, rate: 0.08 },     // white oval (north)
+  { lon: 140, lat: 42.8, a: 2.0, b: 1.3, v: 1.0, col: '#e9dccf', h: 0.85, rate: 0.08 }
+].map(v => ({
+  lon: v.lon * DEG, lat: v.lat * DEG, a: v.a * DEG, b: v.b * DEG,
+  S: v.v * v.b * DEG / 1.52,        // streamfunction amplitude for that peak wind
+  col: hexLin(v.col), h: v.h, rate: v.rate
+}));
+const NV = 20;
+
+// Short-lived events: convective plumes, dark "hot spots", the turbulent wake of the Red Spot…
+// lat: range(s) in degrees; lonRel: longitudes relative to the Red Spot; rate: per second.
+const EVENTS = [
+  { rate: 0.16, lat: [[6.4, 8.8]], rad: [1.0, 1.9], life: [8, 16], str: 0.55, col: '#fcf6ef', h: 1.0 },   // NEB plumes
+  { rate: 0.07, lat: [[5.6, 7.4]], rad: [1.0, 1.6], life: [10, 20], str: 0.4, col: '#6f7884', h: 0.0 },   // hot spots
+  { rate: 0.45, lat: [[-17.5, -11]], lonRel: [-65, -12], rad: [0.6, 1.4], life: [4, 9], str: 0.8, col: '#f7ede3', h: 1.0 }, // GRS wake
+  { rate: 0.06, lat: [[-14, -9]], rad: [0.8, 1.4], life: [6, 12], str: 0.5, col: '#f2e4d6', h: 0.9 },     // SEB spots
+  { rate: 0.12, lat: [[19, 22], [-25, -21], [30, 33], [-37, -32], [41, 45]], rad: [0.5, 0.9], life: [5, 10], str: 0.6, col: '#f6eee6', h: 0.9 },
+  { rate: 0.07, lat: [[25, 28], [-30, -28.5], [36, 39], [-44, -41]], rad: [0.5, 0.9], life: [6, 12], str: 0.5, col: '#996349', h: 0.2 },
+  { rate: 0.05, lat: [[50, 62], [-62, -50]], rad: [1.0, 1.8], life: [8, 14], str: 0.35, col: '#a9a39d', h: 0.6 }
+].map(e => ({ ...e, colLin: hexLin(e.col) }));
+const NE = 32;
+
+// ---------------------------------------------------------------------------
+// Shaders
+// ---------------------------------------------------------------------------
+const VS = `#version 300 es
+in vec2 aPos;
+out vec2 vUv;
+void main() { vUv = aPos * 0.5 + 0.5; gl_Position = vec4(aPos, 0.0, 1.0); }`;
+
+const COMMON = `
+#define PI 3.14159265
+#define NV ${NV}
+#define NE ${NE}
+uniform sampler2D uProfA;   // band color (linear) + cloud height
+uniform sampler2D uProfB;   // x: zonal wind, y: eddy strength
+vec4 profA(float lat) { return texture(uProfA, vec2(lat / PI + 0.5, 0.5)); }
+vec4 profB(float lat) { return texture(uProfB, vec2(lat / PI + 0.5, 0.5)); }
+float wrapPi(float x) { return x - 2.0 * PI * floor((x + PI) / (2.0 * PI)); }
+vec3 hash33(vec3 p) {
+  p = fract(p * vec3(0.1031, 0.1030, 0.0973));
+  p += dot(p, p.yxz + 33.33);
+  return fract((p.xxy + p.yxx) * p.zyx);
+}
+float hash13(vec3 p) {
+  p = fract(p * 0.1031);
+  p += dot(p, p.zyx + 31.32);
+  return fract((p.x + p.y) * p.z);
+}
+// gradient noise, periodic in x with period P (longitude wraps around), ~[-0.7, 0.7]
+float gnoiseP(vec3 p, float P) {
+  vec3 i = floor(p), f = p - i;
+  vec3 u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+  float r[8];
+  for (int k = 0; k < 8; k++) {
+    vec3 o = vec3(float(k & 1), float((k >> 1) & 1), float((k >> 2) & 1));
+    vec3 g = hash33(vec3(mod(i.x + o.x, P), i.y + o.y, i.z + o.z) + vec3(13.1, 71.7, 5.3)) * 2.0 - 1.0;
+    r[k] = dot(g, f - o);
+  }
+  return mix(mix(mix(r[0], r[1], u.x), mix(r[2], r[3], u.x), u.y),
+             mix(mix(r[4], r[5], u.x), mix(r[6], r[7], u.x), u.y), u.z);
+}
+`;
+
+// Wind field: zonal jets + curl of a streamfunction (storms + evolving eddies), so the flow
+// folds and stretches the clouds without creating or destroying them.
+// Output: (dlon/dt, dlat/dt) in rad/s.
+const VEL_FS = `#version 300 es
+precision highp float;
+${COMMON}
+out vec4 fragColor;
+uniform vec2 uRes;
+uniform float uTime, uJet;
+uniform vec4 uVo[NV];      // storms: lon, lat, a, b (rad)
+uniform vec4 uVs[NV];      // x: streamfunction amplitude
+uniform int uNV;
+uniform vec2 uGrs;         // Red Spot position (its turbulent wake)
+float psi(float lon, float lat) {
+  float cl = cos(lat);
+  float ps = 0.0, calm = 0.0;
+  for (int k = 0; k < NV; k++) {
+    if (k >= uNV) break;
+    vec4 v = uVo[k];
+    float dx = wrapPi(lon - v.x) * cl / v.z, dy = (lat - v.y) / v.w;
+    float r2 = dx * dx + dy * dy;
+    if (r2 > 9.0) continue;
+    float r4 = r2 * r2;
+    ps += uVs[k].x * exp(-r4);                  // flat core, fast collar (like the Red Spot)
+    calm = max(calm, exp(-r4 * 0.3));           // no small eddies inside a storm
+  }
+  float A = profB(lat).y * (1.0 - calm);
+  // churning wake west of the Red Spot, in the South Equatorial Belt
+  float dl = wrapPi(lon - uGrs.x);
+  float wake = smoothstep(-1.35, -0.85, dl) * (1.0 - smoothstep(-0.25, -0.08, dl))
+             * smoothstep(-0.345, -0.300, lat) * (1.0 - smoothstep(-0.19, -0.14, lat));
+  A *= 1.0 + 2.2 * wake;
+  // eddies, stretched along the bands; each octave: (cells around, cells per radian of latitude)
+  float x = lon / (2.0 * PI) + 0.5;
+  float n = 0.60 / 19.0 * gnoiseP(vec3(x * 48.0, lat * 19.0, uTime * 0.010), 48.0)
+          + 0.42 / 41.0 * gnoiseP(vec3(x * 110.0, lat * 41.0, uTime * 0.022 + 5.0), 110.0)
+          + 0.30 / 88.0 * gnoiseP(vec3(x * 240.0, lat * 88.0, uTime * 0.045 + 11.0), 240.0)
+          + 0.18 / 190.0 * gnoiseP(vec3(x * 520.0, lat * 190.0, uTime * 0.080 + 17.0), 520.0);
+  return ps + A * n;
+}
+void main() {
+  vec2 uv = gl_FragCoord.xy / uRes;
+  float lon = (uv.x - 0.5) * 2.0 * PI, lat = (uv.y - 0.5) * PI;
+  float h = 0.5 * PI / uRes.y;
+  float cl = max(cos(lat), 0.05);
+  float dpLat = (psi(lon, lat + h) - psi(lon, lat - h)) / (2.0 * h);
+  float dpLon = (psi(lon + h, lat) - psi(lon - h, lat)) / (2.0 * h);
+  float ue = profB(lat).x - dpLat;      // eastward
+  float vn = dpLon / cl;                // northward
+  float polar = 1.0 - smoothstep(1.25, 1.45, abs(lat));
+  fragColor = vec4(ue / cl * uJet * polar, vn * uJet * polar, 0.0, 1.0);
+}`;
+
+// Starting state: the bands, with wavy edges and some mottling
+const INIT_FS = `#version 300 es
+precision highp float;
+${COMMON}
+out vec4 fragColor;
+uniform vec2 uRes;
+uniform vec4 uVo[NV], uVc[NV];
+uniform int uNV;
+void main() {
+  vec2 uv = gl_FragCoord.xy / uRes;
+  float lon = (uv.x - 0.5) * 2.0 * PI, lat = (uv.y - 0.5) * PI;
+  float lw = lat + 0.020 * gnoiseP(vec3(uv.x * 36.0, lat * 14.0, 1.3), 36.0)
+                 + 0.008 * gnoiseP(vec3(uv.x * 120.0, lat * 40.0, 7.1), 120.0);
+  vec4 c = profA(lw);
+  c.rgb *= 1.0 + 0.14 * gnoiseP(vec3(uv.x * 90.0, lat * 60.0, 2.2), 90.0)
+               + 0.08 * gnoiseP(vec3(uv.x * 300.0, lat * 160.0, 4.4), 300.0);
+  for (int k = 0; k < NV; k++) {
+    if (k >= uNV) break;
+    vec4 v = uVo[k];
+    float dx = wrapPi(lon - v.x) * cos(lat) / v.z, dy = (lat - v.y) / v.w;
+    c = mix(c, uVc[k], 1.0 - smoothstep(0.3, 0.8, dx * dx + dy * dy));
+  }
+  fragColor = c;
+}`;
+
+// One simulation step: semi-Lagrangian advection (RK2 back-trace, Catmull-Rom resampling,
+// clamped so it never overshoots), slow relaxation towards the mean bands, storm cores and
+// short-lived events as sources.
+const ADV_FS = `#version 300 es
+precision highp float;
+${COMMON}
+out vec4 fragColor;
+uniform sampler2D uState, uVel;
+uniform vec2 uRes;
+uniform float uDt, uTau, uTime;
+uniform uint uStep;
+uniform float uRound;           // 0.5: the GPU rounds to nearest, 0: it truncates
+uniform vec4 uVo[NV], uVc[NV], uVs[NV];
+uniform int uNV;
+uniform vec4 uEv[NE], uEc[NE];    // events: lon, lat, radius, strength | color, height
+uniform int uNE;
+uvec4 pcg4d(uvec4 v) {
+  v = v * 1664525u + 1013904223u;
+  v.x += v.y * v.w; v.y += v.z * v.x; v.z += v.x * v.y; v.w += v.y * v.z;
+  v ^= v >> 16u;
+  v.x += v.y * v.w; v.y += v.z * v.x; v.z += v.x * v.y; v.w += v.y * v.z;
+  return v;
+}
+vec4 fetchW(ivec2 p) {
+  ivec2 s = ivec2(uRes);
+  p.x = (p.x % s.x + s.x) % s.x;
+  p.y = clamp(p.y, 0, s.y - 1);
+  return texelFetch(uState, p, 0);
+}
+vec4 sampleCR(vec2 uv) {
+  vec2 p = uv * uRes - 0.5;
+  vec2 fl = floor(p), f = p - fl;
+  vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+  vec2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+  vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+  vec2 w3 = f * f * (-0.5 + 0.5 * f);
+  vec2 w12 = w1 + w2;
+  vec2 t0 = (fl - 0.5) / uRes, t3 = (fl + 2.5) / uRes, t12 = (fl + 0.5 + w2 / w12) / uRes;
+  vec4 r = (textureLod(uState, vec2(t0.x, t0.y), 0.0) * w0.x + textureLod(uState, vec2(t12.x, t0.y), 0.0) * w12.x + textureLod(uState, vec2(t3.x, t0.y), 0.0) * w3.x) * w0.y
+         + (textureLod(uState, vec2(t0.x, t12.y), 0.0) * w0.x + textureLod(uState, vec2(t12.x, t12.y), 0.0) * w12.x + textureLod(uState, vec2(t3.x, t12.y), 0.0) * w3.x) * w12.y
+         + (textureLod(uState, vec2(t0.x, t3.y), 0.0) * w0.x + textureLod(uState, vec2(t12.x, t3.y), 0.0) * w12.x + textureLod(uState, vec2(t3.x, t3.y), 0.0) * w3.x) * w3.y;
+  ivec2 i = ivec2(fl);
+  vec4 a = fetchW(i), b = fetchW(i + ivec2(1, 0)), c = fetchW(i + ivec2(0, 1)), d = fetchW(i + ivec2(1, 1));
+  return clamp(r, min(min(a, b), min(c, d)), max(max(a, b), max(c, d)));
+}
+void main() {
+  vec2 uv = gl_FragCoord.xy / uRes;
+  float lon = (uv.x - 0.5) * 2.0 * PI, lat = (uv.y - 0.5) * PI;
+  const vec2 toUV = vec2(0.5 / PI, 1.0 / PI);
+  vec2 v1 = textureLod(uVel, uv, 0.0).xy;
+  vec2 v2 = textureLod(uVel, uv - 0.5 * uDt * v1 * toUV, 0.0).xy;
+  vec2 src = uv - uDt * v2 * toUV;
+  src.y = clamp(src.y, 0.5 / uRes.y, 1.0 - 0.5 / uRes.y);
+  vec4 c = sampleCR(src);
+
+  // slow return to the mean bands (with a little static variation along them)
+  vec4 tgt = profA(lat);
+  tgt.rgb *= 1.0 + 0.10 * gnoiseP(vec3(uv.x * 24.0, lat * 12.0, 3.7), 24.0);
+  c = mix(c, tgt, 1.0 - exp(-uDt / uTau));
+  // fresh small-scale variations, that the winds then shear into streaks and filaments
+  float fn = gnoiseP(vec3(uv.x * 260.0, lat * 95.0, uTime * 0.05), 260.0) * 0.75
+           + gnoiseP(vec3(uv.x * 640.0, lat * 230.0, uTime * 0.09 + 3.0), 640.0) * 0.25;
+  c.rgb *= 1.0 + uDt * 0.018 * fn * profB(lat).y;
+  c.a += uDt * 0.01 * fn;
+
+  float cl = cos(lat);
+  for (int k = 0; k < NV; k++) {
+    if (k >= uNV) break;
+    vec4 v = uVo[k];
+    float dx = wrapPi(lon - v.x) * cl / v.z, dy = (lat - v.y) / v.w;
+    float r2 = dx * dx + dy * dy;
+    if (r2 > 1.6) continue;
+    // darker rim (white ovals), kept going around by the storm's own winds
+    float rim = exp(-pow((r2 - 1.0) / 0.22, 2.0)) * uVs[k].z;
+    c.rgb = mix(c.rgb, tgt.rgb * vec3(0.86, 0.80, 0.76), 1.0 - exp(-uDt * 0.04 * rim));
+    float core = 1.0 - smoothstep(0.25, 0.75, r2);
+    vec4 vcol = uVc[k] * vec4(vec3(mix(0.88, 1.08, smoothstep(0.05, 0.6, r2))), 1.0);   // darker heart
+    c = mix(c, vcol, 1.0 - exp(-uDt * uVs[k].y * core));
+  }
+  for (int k = 0; k < NE; k++) {
+    if (k >= uNE) break;
+    vec4 e = uEv[k];
+    float dx = wrapPi(lon - e.x) * cl, dy = lat - e.y;
+    float d2 = (dx * dx + dy * dy) / (e.z * e.z);
+    if (d2 > 9.0) continue;
+    c = mix(c, uEc[k], 1.0 - exp(-uDt * e.w * exp(-d2)));
+  }
+  // Stochastic rounding. The state is stored as half floats, whose steps (~0.001) are larger
+  // than the slow changes of one step (relaxation, forcing): plain rounding would erase them,
+  // and GPUs that truncate instead of rounding would make the colors fade a little at every
+  // step. A random dither of one step (offset to match how this GPU rounds) is right on average.
+  // (integer hash: a float hash is slightly biased, and the bias would add up over the steps)
+  vec4 ulp = exp2(floor(log2(max(c, vec4(6.2e-5)))) - 10.0);
+  uvec4 h = pcg4d(uvec4(uvec2(gl_FragCoord.xy), uStep, 7u));
+  vec4 rnd = vec4(h >> 8u) * (1.0 / 16777216.0);
+  fragColor = max(c, 0.0) + (rnd - uRound) * ulp;
+}`;
+
+// Rendering: the oblate planet, limb darkening (Minnaert), high haze, slight relief
+const SCENE_FS = `#version 300 es
+precision highp float;
+${COMMON}
+in vec2 vUv;
+out vec4 fragColor;
+uniform sampler2D uState, uVel;
+uniform vec3 uCamPos, uCamRight, uCamUp, uCamFwd, uSun;
+uniform float uTanF, uAspect, uSpin, uExposure, uFade, uTime, uSimTime;
+uniform vec2 uRes, uSimRes;
+const float FLAT = 0.06487;                       // Jupiter's flattening
+const vec3 SQ = vec3(1.0, 1.0 / (1.0 - FLAT), 1.0); // ellipsoid -> unit sphere
+
+// Catmull-Rom (sharp) magnification of the simulation, for close-ups
+vec4 stateCR(vec2 uv) {
+  vec2 p = uv * uSimRes - 0.5;
+  vec2 fl = floor(p), f = p - fl;
+  vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+  vec2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+  vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+  vec2 w3 = f * f * (-0.5 + 0.5 * f);
+  vec2 w12 = w1 + w2;
+  vec2 t0 = (fl - 0.5) / uSimRes, t3 = (fl + 2.5) / uSimRes, t12 = (fl + 0.5 + w2 / w12) / uSimRes;
+  return (textureLod(uState, vec2(t0.x, t0.y), 0.0) * w0.x + textureLod(uState, vec2(t12.x, t0.y), 0.0) * w12.x + textureLod(uState, vec2(t3.x, t0.y), 0.0) * w3.x) * w0.y
+       + (textureLod(uState, vec2(t0.x, t12.y), 0.0) * w0.x + textureLod(uState, vec2(t12.x, t12.y), 0.0) * w12.x + textureLod(uState, vec2(t3.x, t12.y), 0.0) * w3.x) * w12.y
+       + (textureLod(uState, vec2(t0.x, t3.y), 0.0) * w0.x + textureLod(uState, vec2(t12.x, t3.y), 0.0) * w12.x + textureLod(uState, vec2(t3.x, t3.y), 0.0) * w3.x) * w3.y;
+}
+// Filaments finer than the simulation grid, carried by its winds (two staggered flow-map
+// phases, cross-faded, so they never stretch too far)
+float fineDetail(vec2 uv, float lat) {
+  vec2 vel = textureLod(uVel, uv, 0.0).xy * vec2(0.5 / PI, 1.0 / PI);
+  const float P = 6.0;
+  float r = 0.0;
+  for (int i = 0; i < 2; i++) {
+    float ph = uSimTime / P + 0.5 * float(i);
+    float fr = fract(ph), cyc = floor(ph);
+    vec2 q = uv - vel * fr * P;
+    float lw = (q.y - 0.5) * PI;
+    float d = 0.65 * gnoiseP(vec3(q.x * 3000.0, lw * 1400.0, cyc * 7.31 + float(i) * 3.1), 3000.0)
+            + 0.35 * gnoiseP(vec3(q.x * 6400.0, lw * 3100.0, cyc * 5.17 + float(i) * 9.7), 6400.0);
+    r += d * (1.0 - abs(2.0 * fr - 1.0));
+  }
+  return r;
+}
+
+vec3 aces(vec3 x) { return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0); }
+
+void main() {
+  vec2 uv = vUv * 2.0 - 1.0;
+  vec3 rd = normalize(uCamFwd + uv.x * uAspect * uTanF * uCamRight + uv.y * uTanF * uCamUp);
+  vec3 o = uCamPos * SQ, d = rd * SQ;
+  float a = dot(d, d), b = dot(o, d), c = dot(o, o) - 1.0;
+  float disc = b * b - a * c;
+  float tc = -b / a;
+  vec3 pc = o + d * tc;
+  float dist = length(pc);
+  float pxw = tc * 2.0 * uTanF / uRes.y;           // pixel size at the planet
+  float cover = clamp((1.0 - dist) / pxw + 0.5, 0.0, 1.0);   // antialiased limb
+
+  vec3 q = disc > 0.0 ? o + d * ((-b - sqrt(disc)) / a) : pc / dist;   // point on the unit sphere
+  vec3 n = normalize(q * SQ);                       // ellipsoid normal
+  float lat = asin(clamp(q.y, -1.0, 1.0));
+  float lon = atan(q.x, q.z) - uSpin;
+  vec2 tuv = vec2(fract(lon / (2.0 * PI) + 0.5), lat / PI + 0.5);
+  vec2 gx = dFdx(tuv), gy = dFdy(tuv);
+  gx.x -= round(gx.x); gy.x -= round(gy.x);         // no seam where longitude wraps
+  vec4 s = textureGrad(uState, tuv, gx, gy);
+  // simulation texels per screen pixel: below 1, the grid is magnified
+  float fpx = max(length(gx * uSimRes), length(gy * uSimRes));
+  float close = 1.0 - smoothstep(0.45, 0.9, fpx);
+  float fine = 0.0;
+  if (close > 0.0) {
+    vec4 sc = stateCR(tuv);
+    s = mix(s, clamp(sc, 0.0, 1.5), close);
+    // the finest filaments, where the grid is magnified enough for them to show
+    float dc = 1.0 - smoothstep(0.12, 0.30, fpx * 3000.0 / uSimRes.x * 0.5);
+    fine = fineDetail(tuv, lat) * dc * close;
+  }
+
+  // relief from the cloud height (only shows near the terminator)
+  vec2 tx = vec2(1.0 / uSimRes.x, 0.0), ty = vec2(0.0, 1.0 / uSimRes.y);
+  float hE = textureGrad(uState, tuv + tx, gx, gy).a - textureGrad(uState, tuv - tx, gx, gy).a;
+  float hN = textureGrad(uState, tuv + ty, gx, gy).a - textureGrad(uState, tuv - ty, gx, gy).a;
+  vec3 east = normalize(vec3(q.z, 0.0, -q.x) + 1e-5);
+  vec3 north = cross(n, east);
+  float k = 0.35 / (2.0 * PI / uSimRes.x) * 0.0025;
+  vec3 nb = normalize(n - k * (hE / max(cos(lat), 0.1) * east + hN * north));
+
+  vec3 V = -rd;
+  float mu = max(dot(n, V), 1e-3);
+  float mu0 = dot(nb, uSun);
+  // Minnaert limb darkening
+  const float KM = 1.1;
+  float I = pow(max(mu0, 0.0), KM) * pow(mu, KM - 1.0);
+  I *= smoothstep(-0.04, 0.06, dot(n, uSun));       // soft terminator
+
+  vec3 alb = max(s.rgb, 0.0) * (1.0 + 0.16 * fine);
+  // high, bluish haze: thicker towards the poles, seen obliquely near the limb
+  float hz = 0.45 * pow(1.0 - mu, 2.5) + 0.30 * smoothstep(0.85, 1.35, abs(lat));
+  alb = mix(alb, vec3(0.22, 0.25, 0.30), clamp(hz, 0.0, 0.75));
+  vec3 col = alb * I;
+  // the haze also scatters a little bluish light of its own along the limb, even past the terminator
+  col += vec3(0.020, 0.030, 0.042) * pow(1.0 - mu, 2.0) * smoothstep(-0.25, 0.3, dot(n, uSun));
+  // warmer, slightly richer colors, like the Voyager photo
+  float lum = dot(col, vec3(0.2126, 0.7152, 0.0722));
+  col = max(mix(vec3(lum), col, 1.22) * vec3(1.07, 0.98, 0.90), 0.0) * cover;
+
+  col = aces(col * uExposure);
+  vec2 qv = vUv - 0.5;
+  qv.x *= uAspect;
+  col *= mix(1.0, smoothstep(1.2, 0.3, length(qv)), 0.25);
+  col = pow(col, vec3(1.0 / 2.2));
+  col += (hash13(vec3(gl_FragCoord.xy, fract(uTime) * 917.0)) - 0.5) / 255.0;
+  fragColor = vec4(col * uFade, 1.0);
+}`;
+
+// Final pass, at screen resolution: upscale the scene + photographic grain
+const POST_FS = `#version 300 es
+precision highp float;
+in vec2 vUv;
+out vec4 fragColor;
+uniform sampler2D uScene;
+uniform float uGrain, uSeed, uPx;
+float hash13(vec3 p) {
+  p = fract(p * 0.1031);
+  p += dot(p, p.zyx + 31.32);
+  return fract((p.x + p.y) * p.z);
+}
+float vgrain(vec2 p, float s) {
+  vec2 i = floor(p), f = fract(p);
+  f = f * f * (3.0 - 2.0 * f);
+  return mix(mix(hash13(vec3(i, s)), hash13(vec3(i + vec2(1, 0), s)), f.x),
+             mix(hash13(vec3(i + vec2(0, 1), s)), hash13(vec3(i + vec2(1, 1), s)), f.x), f.y);
+}
+void main() {
+  vec3 col = texture(uScene, vUv).rgb;
+  vec2 p = gl_FragCoord.xy / (1.25 * uPx);
+  float nL = (vgrain(p, uSeed) - 0.5) * 1.6 + (hash13(vec3(gl_FragCoord.xy, uSeed + 5.3)) - 0.5) * 0.7;
+  vec3 nC = vec3(vgrain(p * 0.8, uSeed + 11.1), vgrain(p * 0.8, uSeed + 23.7), vgrain(p * 0.8, uSeed + 37.9)) - 0.5;
+  vec3 n = vec3(nL) + nC * 0.45;
+  float l = dot(col, vec3(0.2126, 0.7152, 0.0722));
+  float amp = uGrain * (0.006 + 0.09 * l * (1.0 - l));
+  fragColor = vec4(max(col + n * amp, 0.0), 1.0);
+}`;
+
+function compile(type, src) {
+  const s = gl.createShader(type);
+  gl.shaderSource(s, src);
+  gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+  return s;
+}
+function program(fs) {
+  const p = gl.createProgram();
+  gl.attachShader(p, compile(gl.VERTEX_SHADER, VS));
+  gl.attachShader(p, compile(gl.FRAGMENT_SHADER, fs));
+  gl.bindAttribLocation(p, 0, 'aPos');
+  gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+  const u = {};
+  const n = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS);
+  for (let i = 0; i < n; i++) {
+    const name = gl.getActiveUniform(p, i).name.replace(/\[0\]$/, '');
+    u[name] = gl.getUniformLocation(p, name);
+  }
+  return { p, u };
+}
+
+let progVel, progInit, progAdv, progScene, progPost;
+try {
+  progVel = program(VEL_FS);
+  progInit = program(INIT_FS);
+  progAdv = program(ADV_FS);
+  progScene = program(SCENE_FS);
+  progPost = program(POST_FS);
+} catch (e) {
+  console.error(e);
+  fail();
+  return;
+}
+
+const vao = gl.createVertexArray();
+gl.bindVertexArray(vao);
+gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+gl.enableVertexAttribArray(0);
+gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+
+// ---------------------------------------------------------------------------
+// Simulation textures
+// ---------------------------------------------------------------------------
+function makeTex(w, h, internal, levels, wrapS) {
+  const tex = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, tex);
+  gl.texStorage2D(gl.TEXTURE_2D, levels, internal, w, h);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, levels > 1 ? gl.LINEAR_MIPMAP_LINEAR : gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, wrapS);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  return tex;
+}
+function makeFB(tex) {
+  const fb = gl.createFramebuffer();
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+  return fb;
+}
+function makeProfile(data) {
+  const tex = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, tex);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, PROF_N, 1, 0, gl.RGBA, gl.FLOAT, data);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  return tex;
+}
+
+const maxTex = gl.getParameter(gl.MAX_TEXTURE_SIZE);
+const bigScreen = Math.max(screen.width, screen.height) * (window.devicePixelRatio || 1) >= 1600;
+const simParam = parseInt(params.get('sim'), 10);
+const SIM_FORCED = [512, 1024, 2048, 4096].includes(simParam) && simParam <= maxTex;
+// grid width: 4096 on large screens (2048 if the GPU turns out too slow, see the warm-up),
+// 2048 on small screens
+let SIM_W = SIM_FORCED ? simParam : (bigScreen && maxTex >= 8192 ? 4096 : 2048);
+let SIM_H, VEL_W, VEL_H, state = [], velTex = null, velFB = null, cur = 0;
+
+// How does this GPU store a float into a half-float target: rounded to nearest, or truncated?
+// Write 1 + 0.75 step and read it back.
+const ROUND_OFFSET = (() => {
+  const P = program(`#version 300 es
+precision highp float;
+out vec4 fragColor;
+void main() { fragColor = vec4(1.0 + 0.75 / 1024.0); }`);
+  const tex = makeTex(1, 1, gl.RGBA16F, 1, gl.CLAMP_TO_EDGE), fb = makeFB(tex);
+  gl.viewport(0, 0, 1, 1);
+  gl.useProgram(P.p);
+  gl.bindVertexArray(vao);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+  const px = new Float32Array(4);
+  gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.FLOAT, px);
+  gl.deleteFramebuffer(fb); gl.deleteTexture(tex); gl.deleteProgram(P.p);
+  return px[0] > 1.0005 ? 0.5 : 0.0;
+})();
+
+const texProfA = makeProfile(profA), texProfB = makeProfile(profB);
+function allocSim(w) {
+  for (const o of state) { gl.deleteTexture(o.tex); gl.deleteFramebuffer(o.fb); }
+  if (velTex) { gl.deleteTexture(velTex); gl.deleteFramebuffer(velFB); }
+  SIM_W = w; SIM_H = w / 2; VEL_W = w / 2; VEL_H = w / 4;
+  state = [0, 1].map(() => {
+    const tex = makeTex(SIM_W, SIM_H, gl.RGBA16F, Math.log2(SIM_W) + 1, gl.REPEAT);
+    return { tex, fb: makeFB(tex) };
+  });
+  velTex = makeTex(VEL_W, VEL_H, gl.RG16F, 1, gl.REPEAT);
+  velFB = makeFB(velTex);
+  cur = 0;
+  return gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
+}
+if (!allocSim(SIM_W)) { fail(); return; }
+
+// storm and event data for the shaders
+const vo = new Float32Array(NV * 4), vs = new Float32Array(NV * 4), vc = new Float32Array(NV * 4);
+const ev = new Float32Array(NE * 4), ec = new Float32Array(NE * 4);
+const events = [];
+let simTime = 0, stepCount = 0;
+
+function rand(a, b) { return a + Math.random() * (b - a); }
+function wrapLon(x) { return x - 2 * Math.PI * Math.floor((x + Math.PI) / (2 * Math.PI)); }
+
+function updateStorms(dt) {
+  // storms drift with the wind at their latitude
+  for (const v of VORTICES) v.lon = wrapLon(v.lon + jetAt(v.lat) * JET * dt / Math.cos(v.lat));
+  // events: age, drift, birth
+  for (let i = events.length - 1; i >= 0; i--) {
+    const e = events[i];
+    e.age += dt;
+    if (e.age >= e.life) { events.splice(i, 1); continue; }
+    e.lon = wrapLon(e.lon + jetAt(e.lat) * JET * dt / Math.cos(e.lat));
+  }
+  for (const type of EVENTS) {
+    if (events.length >= NE || Math.random() > type.rate * dt) continue;
+    const band = type.lat[Math.floor(Math.random() * type.lat.length)];
+    const lat = rand(band[0], band[1]) * DEG;
+    const lon = type.lonRel ? VORTICES[0].lon + rand(type.lonRel[0], type.lonRel[1]) * DEG : rand(-Math.PI, Math.PI);
+    events.push({ lon: wrapLon(lon), lat, rad: rand(type.rad[0], type.rad[1]) * DEG,
+      life: rand(type.life[0], type.life[1]), age: 0, str: type.str, col: type.colLin, h: type.h });
+  }
+}
+function packStorms() {
+  VORTICES.forEach((v, i) => {
+    vo.set([v.lon, v.lat, v.a, v.b], i * 4);
+    vs.set([v.S, v.rate, v.h > 0.8 && i > 0 ? 1 : 0, 0], i * 4);
+    vc.set([...v.col, v.h], i * 4);
+  });
+  events.forEach((e, i) => {
+    ev.set([e.lon, e.lat, e.rad, e.str * Math.sin(Math.PI * e.age / e.life)], i * 4);
+    ec.set([...e.col, e.h], i * 4);
+  });
+}
+function bindProfiles(P) {
+  gl.activeTexture(gl.TEXTURE2);
+  gl.bindTexture(gl.TEXTURE_2D, texProfA);
+  gl.uniform1i(P.u.uProfA, 2);
+  gl.activeTexture(gl.TEXTURE3);
+  gl.bindTexture(gl.TEXTURE_2D, texProfB);
+  gl.uniform1i(P.u.uProfB, 3);
+  gl.activeTexture(gl.TEXTURE0);
+}
+
+function initState() {
+  packStorms();
+  gl.useProgram(progInit.p);
+  bindProfiles(progInit);
+  gl.uniform2f(progInit.u.uRes, SIM_W, SIM_H);
+  gl.uniform4fv(progInit.u.uVo, vo);
+  gl.uniform4fv(progInit.u.uVc, vc);
+  gl.uniform1i(progInit.u.uNV, VORTICES.length);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, state[cur].fb);
+  gl.viewport(0, 0, SIM_W, SIM_H);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+}
+
+function simStep(dt) {
+  updateStorms(dt);
+  packStorms();
+  simTime += dt;
+
+  gl.useProgram(progVel.p);
+  bindProfiles(progVel);
+  gl.uniform2f(progVel.u.uRes, VEL_W, VEL_H);
+  gl.uniform1f(progVel.u.uTime, simTime);
+  gl.uniform1f(progVel.u.uJet, JET);
+  gl.uniform4fv(progVel.u.uVo, vo);
+  gl.uniform4fv(progVel.u.uVs, vs);
+  gl.uniform1i(progVel.u.uNV, VORTICES.length);
+  gl.uniform2f(progVel.u.uGrs, VORTICES[0].lon, VORTICES[0].lat);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, velFB);
+  gl.viewport(0, 0, VEL_W, VEL_H);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+  gl.useProgram(progAdv.p);
+  bindProfiles(progAdv);
+  gl.activeTexture(gl.TEXTURE0);
+  gl.bindTexture(gl.TEXTURE_2D, state[cur].tex);
+  gl.uniform1i(progAdv.u.uState, 0);
+  gl.activeTexture(gl.TEXTURE1);
+  gl.bindTexture(gl.TEXTURE_2D, velTex);
+  gl.uniform1i(progAdv.u.uVel, 1);
+  gl.activeTexture(gl.TEXTURE0);
+  gl.uniform2f(progAdv.u.uRes, SIM_W, SIM_H);
+  gl.uniform1f(progAdv.u.uDt, dt);
+  gl.uniform1f(progAdv.u.uTau, 360);
+  gl.uniform1f(progAdv.u.uTime, simTime);
+  gl.uniform1ui(progAdv.u.uStep, stepCount++);
+  gl.uniform1f(progAdv.u.uRound, ROUND_OFFSET);
+  gl.uniform4fv(progAdv.u.uVo, vo);
+  gl.uniform4fv(progAdv.u.uVs, vs);
+  gl.uniform4fv(progAdv.u.uVc, vc);
+  gl.uniform1i(progAdv.u.uNV, VORTICES.length);
+  gl.uniform4fv(progAdv.u.uEv, ev);
+  gl.uniform4fv(progAdv.u.uEc, ec);
+  gl.uniform1i(progAdv.u.uNE, events.length);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, state[1 - cur].fb);
+  gl.viewport(0, 0, SIM_W, SIM_H);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+  cur = 1 - cur;
+}
+function finishSteps() {
+  gl.bindTexture(gl.TEXTURE_2D, state[cur].tex);
+  gl.generateMipmap(gl.TEXTURE_2D);
+}
+
+// ---------------------------------------------------------------------------
+// Render target (adaptive resolution, then upscaled to screen size)
+// ---------------------------------------------------------------------------
+let target = null, sceneW = 0, sceneH = 0;
+let renderScale = Number.isFinite(forcedQ) ? Math.max(0.2, Math.min(1, forcedQ)) : 0.85;
+
+function buildTarget() {
+  const w = Math.max(16, Math.round(canvas.width * renderScale));
+  const h = Math.max(16, Math.round(canvas.height * renderScale));
+  if (target && w === sceneW && h === sceneH) return;
+  if (target) { gl.deleteTexture(target.tex); gl.deleteFramebuffer(target.fb); }
+  sceneW = w; sceneH = h;
+  const tex = makeTex(w, h, gl.RGBA8, 1, gl.CLAMP_TO_EDGE);
+  target = { tex, fb: makeFB(tex) };
+}
+
+let cssW = 0, cssH = 0;
+function resize() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const w = window.innerWidth, h = window.innerHeight;
+  if (w === cssW && h === cssH && canvas.width === Math.round(w * dpr)) return;
+  cssW = w; cssH = h;
+  canvas.width = Math.round(w * dpr);
+  canvas.height = Math.round(h * dpr);
+  buildTarget();
+}
+
+// ---------------------------------------------------------------------------
+// Camera: orbits the planet (drag), zoom (wheel / pinch). Frame of the planet: pole +y,
+// not spinning; the spin is applied as a longitude offset in the shader.
+// ---------------------------------------------------------------------------
+const v3 = {
+  add: (a, b) => [a[0] + b[0], a[1] + b[1], a[2] + b[2]],
+  mul: (a, s) => [a[0] * s, a[1] * s, a[2] * s],
+  cross: (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]],
+  norm: a => { const l = Math.hypot(a[0], a[1], a[2]) || 1; return [a[0] / l, a[1] / l, a[2] / l]; }
+};
+const D0 = 6.5;                   // camera distance at zoom 1 (equatorial radius = 1)
+const TANF0 = 0.178;              // the disk fills ~88 % of the height
+const SUBOBS = 1.5 * DEG;         // sub-observer latitude (as seen from Earth)
+const PHASE = 30 * DEG;           // sun to the right: the left limb fades into shadow, as in the photo
+const SUN = v3.norm([Math.sin(PHASE), Math.sin(3 * DEG), Math.cos(PHASE)]);
+const SPIN0 = -45 * DEG;          // the Red Spot starts left of center, as in the photo
+
+const view = { yaw: 0, pitch: SUBOBS, zoom: 1, zoomS: 1, vyaw: 0, vpitch: 0 };
+const cam = { pos: [0, 0, D0], fwd: [0, 0, -1], right: [1, 0, 0], up: [0, 1, 0], tanF: TANF0, aspect: 1 };
+
+function updateCamera(dt) {
+  if (!dragging) {
+    view.yaw += view.vyaw * dt;
+    view.pitch += view.vpitch * dt;
+    const k = Math.exp(-dt * 3);
+    view.vyaw *= k; view.vpitch *= k;
+  }
+  view.pitch = Math.max(-1.3, Math.min(1.3, view.pitch));
+  view.zoomS += (view.zoom - view.zoomS) * (1 - Math.exp(-dt * 8));
+  const D = 1 + (D0 - 1) / view.zoomS;
+  const cp = Math.cos(view.pitch);
+  const pos = [cp * Math.sin(view.yaw) * D, Math.sin(view.pitch) * D, cp * Math.cos(view.yaw) * D];
+  const fwd = v3.norm(v3.mul(pos, -1));
+  const right = v3.norm(v3.cross(fwd, [0, 1, 0]));
+  const up = v3.cross(right, fwd);
+  const aspect = cssW / cssH;
+  Object.assign(cam, { pos, fwd, right, up, aspect, tanF: aspect < 1 ? TANF0 / aspect : TANF0 });
+}
+
+// pointer: one finger / mouse turns, two fingers zoom
+const pointers = new Map();
+let dragging = false, pinch0 = 0, zoom0 = 1, lastMove = 0;
+canvas.addEventListener('pointerdown', e => {
+  canvas.setPointerCapture(e.pointerId);
+  pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  dragging = true;
+  canvas.classList.add('drag');
+  view.vyaw = view.vpitch = 0;
+  if (pointers.size === 2) {
+    const [a, b] = [...pointers.values()];
+    pinch0 = Math.hypot(a.x - b.x, a.y - b.y); zoom0 = view.zoom;
+  }
+});
+canvas.addEventListener('pointermove', e => {
+  const p = pointers.get(e.pointerId);
+  if (!p) return;
+  const dx = e.clientX - p.x, dy = e.clientY - p.y;
+  p.x = e.clientX; p.y = e.clientY;
+  if (pointers.size === 1) {
+    const k = Math.PI / (0.9 * Math.min(cssW, cssH)) / view.zoomS;
+    view.yaw -= dx * k;
+    view.pitch += dy * k;
+    const now = performance.now(), dts = Math.max(8, now - lastMove) / 1000;
+    lastMove = now;
+    view.vyaw = -dx * k / dts * 0.5 + view.vyaw * 0.5;
+    view.vpitch = dy * k / dts * 0.5 + view.vpitch * 0.5;
+  } else if (pointers.size === 2 && pinch0 > 0) {
+    const [a, b] = [...pointers.values()];
+    setZoom(zoom0 * Math.hypot(a.x - b.x, a.y - b.y) / pinch0);
+  }
+});
+function endPointer(e) {
+  pointers.delete(e.pointerId);
+  if (pointers.size === 0) {
+    dragging = false;
+    canvas.classList.remove('drag');
+    if (performance.now() - lastMove > 80) view.vyaw = view.vpitch = 0;
+  }
+  pinch0 = 0;
+}
+canvas.addEventListener('pointerup', endPointer);
+canvas.addEventListener('pointercancel', endPointer);
+function setZoom(z) { view.zoom = Math.max(1, Math.min(3, z)); }
+canvas.addEventListener('wheel', e => {
+  e.preventDefault();
+  setZoom(view.zoom * Math.exp(-e.deltaY * (e.deltaMode === 1 ? 0.05 : 0.0015)));
+}, { passive: false });
+window.addEventListener('dblclick', () => {
+  if (!document.fullscreenElement) document.documentElement.requestFullscreen?.().catch(() => {});
+  else document.exitFullscreen?.();
+});
+
+// ---------------------------------------------------------------------------
+// Render loop
+// ---------------------------------------------------------------------------
+const SIM_DT = 0.125;             // simulation step (s of simulated time)
+const WARM_DT = 0.5;
+let warmLeft = WARM, warmTotal = WARM, warmFrames = 0, warmMs = 0;
+let simAcc = 0, readyAt = -1, startAt = 0;
+let frames = 0, accTime = 0, lastNow = 0, lastAdjust = 0, frameCount = 0;
+const loading = document.getElementById('loading');
+
+initState();
+
+function adaptQuality(now, dtMs) {
+  if (Number.isFinite(forcedQ)) return;
+  frames++; accTime += dtMs;
+  if (now - lastAdjust < 1500 || frames < 20) return;
+  const avg = accTime / frames;
+  frames = 0; accTime = 0; lastAdjust = now;
+  if (avg > 24 && renderScale > 0.4) { renderScale = Math.max(0.4, renderScale * 0.85); buildTarget(); }
+  else if (avg < 17.5 && renderScale < 1) { renderScale = Math.min(1, renderScale * 1.06); buildTarget(); }
+}
+
+function frame(now) {
+  requestAnimationFrame(frame);
+  resize();
+  const dtMs = lastNow ? Math.min(now - lastNow, 100) : 16;
+  lastNow = now;
+  if (document.hidden) return;
+  gl.bindVertexArray(vao);
+
+  // spin up the atmosphere before showing it (a few steps per frame)
+  if (warmLeft > 0) {
+    // too slow for the large grid (first frames of the warm-up)? start again on a smaller one
+    warmFrames++;
+    if (warmFrames > 2 && warmFrames <= 8) warmMs += dtMs;
+    if (warmFrames === 8 && warmMs / 6 > 160 && SIM_W > 2048 && !SIM_FORCED) {
+      allocSim(2048);
+      events.length = 0;
+      initState();
+      warmLeft = WARM;
+    }
+    for (let i = 0; i < 24 && warmLeft > 0; i++) { simStep(WARM_DT); warmLeft -= WARM_DT; }
+    finishSteps();
+    loading.textContent = `Simulating Jupiter's atmosphere… ${Math.round(100 * (1 - warmLeft / warmTotal))} %`;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.viewport(0, 0, canvas.width, canvas.height);
+    gl.clearColor(0, 0, 0, 1);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    if (warmLeft <= 0) { readyAt = now; startAt = now; loading.hidden = true; }
+    return;
+  }
+  if (readyAt < 0) { readyAt = startAt = now; loading.hidden = true; }
+  if (now - readyAt > 3000) adaptQuality(now, dtMs);
+
+  // simulation: fixed steps (at most 3 per frame)
+  simAcc += dtMs / 1000 * FLOW;
+  let n = 0;
+  while (simAcc >= SIM_DT && n < 3) { simStep(SIM_DT); simAcc -= SIM_DT; n++; }
+  if (n === 3) simAcc = 0;
+  if (n) finishSteps();
+
+  const t = (now - startAt) * 0.001 + T_OFFSET;
+  updateCamera(dtMs / 1000);
+
+  gl.useProgram(progScene.p);
+  const U = progScene.u;
+  bindProfiles(progScene);
+  gl.activeTexture(gl.TEXTURE0);
+  gl.bindTexture(gl.TEXTURE_2D, state[cur].tex);
+  gl.uniform1i(U.uState, 0);
+  gl.uniform3fv(U.uCamPos, cam.pos);
+  gl.uniform3fv(U.uCamRight, cam.right);
+  gl.uniform3fv(U.uCamUp, cam.up);
+  gl.uniform3fv(U.uCamFwd, cam.fwd);
+  gl.uniform3fv(U.uSun, SUN);
+  gl.uniform1f(U.uTanF, cam.tanF);
+  gl.uniform1f(U.uAspect, cam.aspect);
+  gl.uniform1f(U.uSpin, SPIN0 + 2 * Math.PI * SPEED * t / ROT_PERIOD);
+  gl.uniform1f(U.uExposure, EXPOSURE);
+  gl.uniform1f(U.uTime, t);
+  gl.uniform1f(U.uSimTime, simTime + simAcc);
+  gl.activeTexture(gl.TEXTURE1);
+  gl.bindTexture(gl.TEXTURE_2D, velTex);
+  gl.uniform1i(U.uVel, 1);
+  gl.activeTexture(gl.TEXTURE0);
+  gl.uniform2f(U.uRes, sceneW, sceneH);
+  gl.uniform2f(U.uSimRes, SIM_W, SIM_H);
+  const fade = Math.min(1, (now - readyAt) / 2000);
+  gl.uniform1f(U.uFade, fade * fade * (3 - 2 * fade));
+  gl.bindFramebuffer(gl.FRAMEBUFFER, target.fb);
+  gl.viewport(0, 0, sceneW, sceneH);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  gl.viewport(0, 0, canvas.width, canvas.height);
+  gl.useProgram(progPost.p);
+  gl.activeTexture(gl.TEXTURE0);
+  gl.bindTexture(gl.TEXTURE_2D, target.tex);
+  gl.uniform1i(progPost.u.uScene, 0);
+  gl.uniform1f(progPost.u.uGrain, GRAIN);
+  gl.uniform1f(progPost.u.uSeed, (frameCount++ % 4096) * 1.618);
+  gl.uniform1f(progPost.u.uPx, canvas.width / Math.max(cssW, 1));
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+}
+
+resize();
+requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
