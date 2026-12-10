@@ -136,7 +136,9 @@ ${NOISE_GLSL}
 
 #define PI 3.14159265
 const float RP = 1.0;               // planet radius
-const float RA = 1.022;             // top of the atmosphere (thickness slightly exaggerated)
+// top of the atmosphere: high enough (≈ 10 scale heights) that the glow has faded to black
+// before it; a lower top cuts the haze off while it is still visible (hard edge against space)
+const float RA = 1.042;
 const float HR = 0.0040;            // Rayleigh scale height
 const float HM = 0.0010;            // Mie scale height (haze)
 // Rayleigh coefficients (blue scatters most): realistic vertical optical depth
@@ -174,7 +176,7 @@ vec3 atmosphere(vec3 ro, vec3 rd, float tMax, out vec3 T) {
   if (a.y < 0.0) return vec3(0.0);
   float t0 = max(a.x, 0.0), t1 = min(a.y, tMax);
   if (t1 <= t0) return vec3(0.0);
-  const int N = 16;
+  const int N = 20;
   float ds = (t1 - t0) / float(N);
   float mu = dot(rd, uSun);
   float pr = 3.0 / (16.0 * PI) * (1.0 + mu * mu);
@@ -253,12 +255,17 @@ float cloudTop(float c) { return CH * smoothstep(0.03, 0.55, c); }   // fairly f
 
 // Cloud shadows: march towards the sun above the cloud height field.
 // x: light reaching the ground, y: light reaching the top of the local cloud (cloud-on-cloud shadows)
-vec2 cloudShadow(vec3 n, vec3 L, float h0, float baseLod, float jit) {
+// direction of the sun along the ground, and the slope (tangent of the elevation) of its rays
+vec3 sunAlongGround(vec3 n, vec3 L, out float tanE) {
   float sinE = max(dot(n, L), 0.02);   // below the horizon, extinction is handled (smoothly) elsewhere
   vec3 Lt = L - n * sinE;
   float lt = max(length(Lt), 1e-4);
-  vec3 dir = Lt / lt;
-  float tanE = sinE / lt;
+  tanE = sinE / lt;
+  return Lt / lt;
+}
+vec2 cloudShadow(vec3 n, vec3 L, float h0, float baseLod, float jit) {
+  float tanE;
+  vec3 dir = sunAlongGround(n, L, tanE);
   float maxD = min(CH / tanE, 0.05);
   const int NS = 14;
   float stepL = maxD / float(NS);
@@ -275,11 +282,29 @@ vec2 cloudShadow(vec3 n, vec3 L, float h0, float baseLod, float jit) {
 }
 
 const mat3 MR = mat3(0.00, 0.80, 0.60, -0.80, 0.36, -0.48, -0.60, -0.48, 0.64);
-// cloud detail finer than the map (cells from ~0.006 to ~0.0005 rad), filtered per pixel
-float detailAt(vec3 p, vec3 gx, vec3 gy) {
-  float a = textureGrad(uDetail, p * 9.0, gx * 9.0, gy * 9.0).r;
-  float b = textureGrad(uDetail, MR * p * 31.0, MR * gx * 31.0, MR * gy * 31.0).r;
-  return clamp((a * 0.6 + b * 0.4 - 0.5) * 1.8 + 0.5, 0.0, 1.0);
+const mat3 MR2 = mat3(0.36, 0.48, -0.80, -0.80, 0.60, 0.00, 0.48, 0.64, 0.60);
+// Cloud detail finer than the map: 4 scales, from ~0.014 rad (a few map texels) down to
+// ~0.00005 rad (≈ 0.3 km, finer than a pixel in the foreground), each filtered per pixel
+// (mipmaps) so it fades out smoothly where it can't be resolved.
+// Texture values: mean 0.49, std 0.098; both outputs have zero mean and unit std.
+// x: all scales (shapes the edges); y: coarser scales only (relief of the cloud tops: billows,
+// not "sandpaper").
+vec2 detailAt(vec3 p, vec3 gx, vec3 gy) {
+  float a = textureGrad(uDetail, p * 9.0, gx * 9.0, gy * 9.0).r - 0.492;
+  float b = textureGrad(uDetail, MR * p * 31.0, MR * gx * 31.0, MR * gy * 31.0).r - 0.492;
+  float c = textureGrad(uDetail, MR2 * p * 107.0, MR2 * gx * 107.0, MR2 * gy * 107.0).r - 0.492;
+  float d = textureGrad(uDetail, MR * (MR2 * p) * 347.0, MR * (MR2 * gx) * 347.0, MR * (MR2 * gy) * 347.0).r - 0.492;
+  return vec2((a * 0.40 + b * 0.32 + c * 0.20 + d * 0.12) / (0.098 * 0.56),
+              (a * 0.30 + b * 0.55 + c * 0.25) / (0.098 * 0.68));
+}
+
+// Close up, the map's blurry coverage c becomes a threshold on the detail noise D: the covered
+// fraction stays ≈ c, but the edges are broken up into puffs and gaps down to the pixel.
+const float AN = 0.30;
+float erode(float c, float D, float s) {
+  float u = clamp((c + D * AN - 0.5 + s) / (2.0 * s), 0.0, 1.0);
+  float veil = 0.3 * c * smoothstep(-1.5, 1.0, D);          // a hint of the thin, patchy veils
+  return max(u * u * (3.0 - 2.0 * u), veil);
 }
 
 float ggxSpec(float nh, float nl, float nv, float a) {
@@ -314,14 +339,33 @@ vec3 shadeSurface(vec3 ro, vec3 rd, float t, vec2 uv) {
   float land = 1.0 - water;
   float ndlRaw = dot(n, L);
 
-  // --- cloud detail finer than the map: frayed edges, small bumps ---
-  float D0 = detailAt(n, gx, gy);
-  float epsD = max(0.0003, 0.5 * fp);
-  float D1 = detailAt(n + t1 * epsD, gx, gy);
-  float D2 = detailAt(n + t2 * epsD, gx, gy);
-  float edge = c0 * (1.0 - c0) * 4.0;                       // mostly on edges and thin veils
-  float cloud = clamp(c0 + (D0 - 0.5) * 0.45 * edge, 0.0, 1.0);
+  // --- clouds: the map says where they are, procedural detail says what they look like ---
+  vec2 D0 = detailAt(n, gx, gy);
+  float epsD = max(0.00004, 0.5 * fp);
+  vec2 D1 = detailAt(n + t1 * epsD, gx, gy);
+  vec2 D2 = detailAt(n + t2 * epsD, gx, gy);
+  vec2 gD = vec2(D1.x - D0.x, D2.x - D0.x) / epsD;          // slope of the full detail
+  vec2 gB = vec2(D1.y - D0.y, D2.y - D0.y) / epsD;          // slope of the billows
+  vec2 gc = vec2(cx - c0, cy - c0) / eps;
   float dMask = smoothstep(0.03, 0.4, c0);
+  // 0 far away (a map texel ≤ a pixel: the map is enough), 1 close up (a texel spans several pixels)
+  // (average footprint size: at grazing angles the pixel is stretched along the view only)
+  float zoom = 1.0 - smoothstep(0.3, 1.1, sqrt(length(gx) * length(gy)) / uTexel);
+  // far away: the map as it is, with lightly frayed edges
+  float edge = c0 * (1.0 - c0) * 4.0;
+  const float AF = 0.06;
+  float cloudFar = clamp(c0 + D0.x * AF * edge, 0.0, 1.0);
+  vec2 gradFar = gc + AF * edge * gD;
+  // close up: threshold on the detail noise (see erode), with soft translucent fringes
+  vec2 gradX = gc + AN * gD;
+  float sN = max(0.2, 1.5 * length(gradX) * fp);            // antialiasing of the edges
+  float cloudNear = erode(c0, D0.x, sN);
+  float uN = clamp((c0 + D0.x * AN - 0.5 + sN) / (2.0 * sN), 0.0, 1.0);
+  vec2 gradNear = gradX * (6.0 * uN * (1.0 - uN) / (2.0 * sN));
+  float cloud = mix(cloudFar, cloudNear, zoom);
+  vec2 gradC = mix(gradFar, gradNear, zoom);
+  // optical thickness: varies inside the cloud too (denser cores, thinner fringes)
+  float dens = mix(cloud, clamp((c0 + D0.x * AN - 0.3) / 0.8, 0.0, 1.0), zoom);
 
   // --- ground: real colors (NASA), slightly darkened for a realistic albedo ---
   vec3 alb = surf * 0.62;
@@ -335,8 +379,18 @@ vec3 shadeSurface(vec3 ro, vec3 rd, float t, vec2 uv) {
   // cast shadows (on the ground and between clouds)
   float baseLod = log2(max(fp, uTexel) / uTexel);
   float jit = hash13(vec3(gl_FragCoord.xy, fract(uTime * 0.37) * 61.0 + 3.7));   // no "stair-step" shadows
-  float hc = max(cloudTop(cloud) + CH * 0.3 * (D0 - 0.5) * dMask, 0.0);
+  float hc = max(cloudTop(cloud) + CH * 0.04 * D0.y * dMask, 0.0);
   vec2 vis = cloudShadow(n, L, hc, baseLod, jit);
+  if (zoom > 0.0) {
+    // close up, the ground shadow has the same crisp outline as the clouds: look up the cloud
+    // field where the sun's ray crosses the cloud layer
+    float tanE;
+    vec3 sdir = sunAlongGround(n, L, tanE);
+    vec3 ps = n + sdir * min(CH * 0.5 / tanE, 0.05);
+    float cs = cloudRemap(cloudTex(lonlat(ps), g1, g2));
+    float shNear = erode(cs, detailAt(ps, gx, gy).x, sN);
+    vis.x = mix(vis.x, 1.0 - 0.88 * shNear, zoom);
+  }
 
   float ndl = max(ndlRaw, 0.0);
   vec3 sky = vec3(0.02, 0.05, 0.12) * lit;
@@ -354,13 +408,14 @@ vec3 shadeSurface(vec3 ro, vec3 rd, float t, vec2 uv) {
   float Fv = 0.02 + 0.98 * pow(1.0 - nv, 5.0);
   ground += (sunT * SUN_E * spec * vis.x + Fv * vec3(0.02, 0.045, 0.10) * lit) * water;
 
-  // --- clouds: shaded from the slope of the real cloud cover + detail + self-shadowing ---
-  vec2 gc = vec2(cx - c0, cy - c0) / eps;
-  vec2 gD = vec2(D1 - D0, D2 - D0) / epsD;
-  vec2 gt = CH * 2.0 * gc + CH * 0.35 * dMask * gD;
+  // --- clouds: shaded from the slope of the cloud field (map + detail) + self-shadowing ---
+  // relief: overall slope of the cloud field + billows on the tops (stronger close up)
+  vec2 gt = CH * 1.2 * gradC + CH * mix(0.06, 0.22, zoom) * dMask * gB;
+  float lgt = length(gt);
+  if (lgt > 1.0) gt *= 1.0 / lgt;                           // no grazing normals on crisp edges
   vec3 Nc = normalize(n - (gt.x * t1 + gt.y * t2));
   float cdif = max((dot(Nc, L) + 0.35) / 1.35 * 1.1, 0.0);   // wrap lighting: diffuse clouds
-  float thick = mix(0.50, 0.92, smoothstep(0.05, 0.85, cloud));
+  float thick = mix(0.45, 0.95, smoothstep(0.05, 0.9, dens));
   // forward scattering: clouds light up when looking towards the sun (near the limb)
   float muS = dot(-V, L);
   thick *= mix(1.0, (1.0 - 0.36) / pow(1.0 + 0.36 - 1.2 * muS, 1.5), 0.45);
