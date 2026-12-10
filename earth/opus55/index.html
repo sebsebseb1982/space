@@ -1,0 +1,760 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Earth</title>
+<meta name="description" content="The rotating Earth seen from orbit, with its atmosphere, rendered in real time with WebGL2.">
+<meta name="theme-color" content="#000000">
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  canvas { position: fixed; inset: 0; width: 100%; height: 100%; display: block; }
+  #msg {
+    position: fixed; inset: 0; display: grid; place-items: center; padding: 2rem;
+    color: #8fb8ff; font: 16px/1.5 system-ui, sans-serif; text-align: center;
+  }
+  #msg[hidden], #loading[hidden] { display: none; }
+  #loading {
+    position: fixed; left: 0; right: 0; bottom: 2rem; text-align: center;
+    color: rgba(170, 200, 255, 0.55); font: 14px/1.4 system-ui, sans-serif; letter-spacing: 0.05em;
+  }
+  #credit {
+    position: fixed; right: 0.6rem; bottom: 0.4rem; color: rgba(255, 255, 255, 0.28);
+    font: 10px/1.3 system-ui, sans-serif; pointer-events: none;
+  }
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+<div id="loading">Loading Earth…</div>
+<div id="credit">Imagery: NASA Visible Earth (Blue Marble) · clouds: Solar System Scope, CC BY 4.0</div>
+<div id="msg" hidden>Your browser does not support WebGL2,<br>which is required to display the Earth.</div>
+
+<script>
+(() => {
+'use strict';
+
+// ---------------------------------------------------------------------------
+// Parameters
+//   ?speed=2     rotate twice as fast (?vitesse=2 also works)
+//   ?q=0.5       force the render resolution (adaptive otherwise)
+//   ?tex=4k      lighter textures
+//   ?t=120       start 120 s further into the rotation
+// ---------------------------------------------------------------------------
+const params = new URLSearchParams(location.search);
+const forcedQ = parseFloat(params.get('q'));
+const speedParam = params.get('speed') ?? params.get('vitesse');   // 'vitesse': former French name
+const SPEED = speedParam !== null ? parseFloat(speedParam) || 0 : 1;
+const T_OFFSET = parseFloat(params.get('t')) || 0;   // time offset (s)
+const ROT_PERIOD = 1800;          // seconds per full turn at speed 1
+const CAM_DIST = 1.12;           // camera distance from Earth's center (radius = 1): low orbit
+const EXPOSURE = 0.46;           // dark image, like the reference photo
+
+const canvas = document.getElementById('gl');
+const gl = canvas.getContext('webgl2', {
+  antialias: false, alpha: false, depth: false, stencil: false,
+  premultipliedAlpha: false, powerPreference: 'high-performance'
+});
+if (!gl) { document.getElementById('msg').hidden = false; return; }
+
+// ---------------------------------------------------------------------------
+// Shaders
+// ---------------------------------------------------------------------------
+const VS = `#version 300 es
+in vec2 aPos;
+out vec2 vUv;
+void main() { vUv = aPos * 0.5 + 0.5; gl_Position = vec4(aPos, 0.0, 1.0); }`;
+
+// Shared noise functions
+const NOISE_GLSL = `
+vec3 hash33(vec3 p) {
+  p = fract(p * vec3(0.1031, 0.1030, 0.0973));
+  p += dot(p, p.yxz + 33.33);
+  return fract((p.xxy + p.yxx) * p.zyx);
+}
+float hash13(vec3 p) {
+  p = fract(p * 0.1031);
+  p += dot(p, p.zyx + 31.32);
+  return fract((p.x + p.y) * p.z);
+}
+`;
+
+// Periodic 3D texture of cumulus "buds": inverted cellular noise, 3 octaves
+const DETAIL_FS = `#version 300 es
+precision highp float;
+out vec4 fragColor;
+uniform float uLayer, uN;
+${NOISE_GLSL}
+float worleyP(vec3 p, float C) {
+  vec3 q = p * C;
+  vec3 i = floor(q), f = fract(q);
+  float md = 8.0;
+  for (int z = -1; z <= 1; z++) for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {
+    vec3 o = vec3(float(x), float(y), float(z));
+    vec3 d = o + hash33(mod(i + o, C) + C * 17.0) - f;
+    md = min(md, dot(d, d));
+  }
+  return sqrt(md);
+}
+// periodic value noise (seamlessly tileable texture)
+float vnoiseP(vec3 p, float C) {
+  vec3 i = floor(p), f = fract(p);
+  f = f * f * (3.0 - 2.0 * f);
+  float r = 0.0;
+  for (int k = 0; k < 8; k++) {
+    vec3 o = vec3(float(k & 1), float((k >> 1) & 1), float((k >> 2) & 1));
+    float h = hash13(mod(i + o, C) + 31.7);
+    vec3 w = mix(1.0 - f, f, o);
+    r += h * w.x * w.y * w.z;
+  }
+  return r;
+}
+void main() {
+  vec3 p = vec3(gl_FragCoord.xy, uLayer + 0.5) / uN;
+  // soft fBm (no regular cells) with a hint of Worley for the "cauliflower" look
+  float f = 0.0, a = 0.5, s = 8.0;
+  for (int o = 0; o < 4; o++) { f += a * vnoiseP(p * s, s); a *= 0.5; s *= 2.0; }
+  f /= 0.9375;
+  float w = 1.0 - worleyP(p, 8.0);
+  fragColor = vec4(clamp(mix(f, w, 0.25), 0.0, 1.0), 0.0, 0.0, 1.0);
+}`;
+
+// Rendering: ray casting on the sphere + atmospheric scattering (Rayleigh + Mie)
+const SCENE_FS = `#version 300 es
+precision highp float;
+in vec2 vUv;
+out vec4 fragColor;
+uniform sampler2D uSurf;           // surface colors (NASA Blue Marble), sRGB
+uniform sampler2D uCloud;          // cloud cover
+uniform sampler2D uWater;          // water (1) / land (0) mask
+uniform highp sampler3D uDetail;  // fine cloud detail
+uniform mat3 uRot;                 // world frame -> Earth frame
+uniform vec3 uCamPos, uCamRight, uCamUp, uCamFwd, uSun;
+uniform float uTanF, uAspect, uTime, uFade, uTexel, uExposure;
+uniform vec2 uRes;
+${NOISE_GLSL}
+
+#define PI 3.14159265
+const float RP = 1.0;               // planet radius
+const float RA = 1.022;             // top of the atmosphere (thickness slightly exaggerated)
+const float HR = 0.0040;            // Rayleigh scale height
+const float HM = 0.0010;            // Mie scale height (haze)
+// Rayleigh coefficients (blue scatters most): realistic vertical optical depth
+const vec3 BR = vec3(5.5, 12.8, 31.0) * (0.0085 / HR);
+const float BM = 3.5 * (0.0016 / HM);
+const float SUN_E = 2.4;            // ground irradiance
+const float SUN_I = SUN_E * PI;     // same sun for the atmosphere (scattered radiance)
+
+vec2 sphere(vec3 ro, vec3 rd, float r) {
+  float b = dot(ro, rd);
+  float c = dot(ro, ro) - r * r;
+  float h = b * b - c;
+  if (h < 0.0) return vec2(-1.0);
+  h = sqrt(h);
+  return vec2(-b - h, -b + h);
+}
+vec2 dens(vec3 p) {
+  float h = max(length(p) - RP, 0.0);
+  return exp(-h / vec2(HR, HM));
+}
+// optical depth (Rayleigh, Mie) between p and the sun
+vec2 sunDepth(vec3 p) {
+  if (sphere(p, uSun, RP * 0.998).x > 0.0) return vec2(1e3);   // in Earth's shadow
+  float L = sphere(p, uSun, RA).y;
+  float ds = L / 6.0;
+  vec2 od = vec2(0.0);
+  for (int i = 0; i < 6; i++) od += dens(p + uSun * ds * (float(i) + 0.5));
+  return od * ds;
+}
+vec3 extinction(vec2 od) { return exp(-(BR * od.x + BM * 1.1 * od.y)); }
+
+vec3 atmosphere(vec3 ro, vec3 rd, float tMax, out vec3 T) {
+  T = vec3(1.0);
+  vec2 a = sphere(ro, rd, RA);
+  if (a.y < 0.0) return vec3(0.0);
+  float t0 = max(a.x, 0.0), t1 = min(a.y, tMax);
+  if (t1 <= t0) return vec3(0.0);
+  const int N = 16;
+  float ds = (t1 - t0) / float(N);
+  float mu = dot(rd, uSun);
+  float pr = 3.0 / (16.0 * PI) * (1.0 + mu * mu);
+  const float g = 0.76;
+  float pm = 3.0 / (8.0 * PI) * ((1.0 - g * g) * (1.0 + mu * mu)) / ((2.0 + g * g) * pow(1.0 + g * g - 2.0 * g * mu, 1.5));
+  vec2 odV = vec2(0.0);
+  vec3 sumR = vec3(0.0), sumM = vec3(0.0);
+  float jit = hash13(vec3(gl_FragCoord.xy, fract(uTime) * 61.0));
+  for (int i = 0; i < N; i++) {
+    vec3 p = ro + rd * (t0 + ds * (float(i) + jit));
+    vec2 d = dens(p) * ds;
+    odV += d;
+    // the atmosphere is exaggerated, so fade out its upper part past dusk
+    float day = smoothstep(-0.10, 0.04, dot(p, uSun) / length(p));
+    vec3 att = extinction(odV + sunDepth(p)) * day;
+    sumR += att * d.x;
+    sumM += att * d.y;
+  }
+  T = extinction(odV);
+  // like a camera (white balance): keep the attenuation, not all of the yellowing
+  T = mix(vec3(dot(T, vec3(0.3, 0.5, 0.2))), T, 0.35);
+  return SUN_I * (sumR * BR * pr + sumM * BM * pm);
+}
+
+float vnoise(vec3 x) {
+  vec3 i = floor(x), f = fract(x);
+  f = f * f * (3.0 - 2.0 * f);
+  return mix(mix(mix(hash13(i), hash13(i + vec3(1, 0, 0)), f.x),
+                 mix(hash13(i + vec3(0, 1, 0)), hash13(i + vec3(1, 1, 0)), f.x), f.y),
+             mix(mix(hash13(i + vec3(0, 0, 1)), hash13(i + vec3(1, 0, 1)), f.x),
+                 mix(hash13(i + vec3(0, 1, 1)), hash13(i + vec3(1, 1, 1)), f.x), f.y), f.z);
+}
+
+vec3 rayDir(vec2 uv) {
+  return normalize(uCamFwd + uv.x * uAspect * uTanF * uCamRight + uv.y * uTanF * uCamUp);
+}
+
+// shift of the hit point when moving to the neighboring pixel (for texture filtering)
+vec3 footprint(vec3 rdn, vec3 rd, float t, vec3 nw) {
+  float dn = min(dot(rdn, nw), -1e-3);
+  vec3 dp = rdn * (t * dot(rd, nw) / dn) - rd * t;
+  float l = length(dp);
+  return l > 0.5 ? dp * (0.5 / l) : dp;
+}
+
+// --- equirectangular maps: direction (Earth frame) -> texture coordinates ---
+vec2 lonlat(vec3 d) {
+  d = normalize(d);
+  return vec2(atan(-d.z, d.x) * (0.5 / PI) + 0.5, 0.5 - asin(clamp(d.y, -1.0, 1.0)) / PI);
+}
+// change in coordinates for a small offset dd (exact computation: no seam at ±180°)
+vec2 dLonlat(vec3 d, vec3 dd) {
+  float r2 = max(d.x * d.x + d.z * d.z, 1e-6);
+  return vec2((d.z * dd.x - d.x * dd.z) / r2 * (0.5 / PI), -dd.y / sqrt(r2) / PI);
+}
+// bicubic filtering (B-spline, 4 bilinear fetches): no diamond-shaped "pixels" when magnified
+float cloudTex(vec2 uv, vec2 g1, vec2 g2) {
+  vec2 sz = vec2(textureSize(uCloud, 0));
+  vec2 p = uv * sz - 0.5;
+  vec2 i = floor(p), f = p - i;
+  vec2 f2 = f * f, f3 = f2 * f;
+  vec2 w0 = (1.0 - 3.0 * f + 3.0 * f2 - f3) / 6.0;
+  vec2 w1 = (4.0 - 6.0 * f2 + 3.0 * f3) / 6.0;
+  vec2 w2 = (1.0 + 3.0 * f + 3.0 * f2 - 3.0 * f3) / 6.0;
+  vec2 w3 = f3 / 6.0;
+  vec2 s0 = w0 + w1, s1 = w2 + w3;
+  vec2 c0 = (i - 0.5 + w1 / s0) / sz, c1 = (i + 1.5 + w3 / s1) / sz;
+  return s0.y * (s0.x * textureGrad(uCloud, vec2(c0.x, c0.y), g1, g2).r + s1.x * textureGrad(uCloud, vec2(c1.x, c0.y), g1, g2).r)
+       + s1.y * (s0.x * textureGrad(uCloud, vec2(c0.x, c1.y), g1, g2).r + s1.x * textureGrad(uCloud, vec2(c1.x, c1.y), g1, g2).r);
+}
+// the map is a photo (gamma luminance): opacity ≈ linear reflectance / cloud albedo
+float cloudRemap(float v) { return clamp(pow(max(v - 0.02, 0.0), 1.7) * 1.55, 0.0, 1.0); }
+
+const float CH = 0.0014;            // cloud thickness (slightly exaggerated)
+float cloudTop(float c) { return CH * smoothstep(0.03, 0.55, c); }   // fairly flat tops
+
+// Cloud shadows: march towards the sun above the cloud height field.
+// x: light reaching the ground, y: light reaching the top of the local cloud (cloud-on-cloud shadows)
+vec2 cloudShadow(vec3 n, vec3 L, float h0, float baseLod, float jit) {
+  float sinE = max(dot(n, L), 0.02);   // below the horizon, extinction is handled (smoothly) elsewhere
+  vec3 Lt = L - n * sinE;
+  float lt = max(length(Lt), 1e-4);
+  vec3 dir = Lt / lt;
+  float tanE = sinE / lt;
+  float maxD = min(CH / tanE, 0.05);
+  const int NS = 14;
+  float stepL = maxD / float(NS);
+  float lod = max(baseLod, log2(stepL / uTexel) - 0.5);
+  vec2 od = vec2(0.0);
+  for (int i = 0; i < NS; i++) {
+    float s = stepL * (float(i) + jit);
+    float h = cloudTop(cloudRemap(textureLod(uCloud, lonlat(n + dir * s), lod).r));
+    float ray = s * tanE + 0.5 * s * s;   // the ray climbs, and Earth's curvature carries it further away
+    od.x += max(h - ray, 0.0);
+    od.y += max(h - (h0 + ray), 0.0);
+  }
+  return exp(-od * (1.6 / CH));
+}
+
+const mat3 MR = mat3(0.00, 0.80, 0.60, -0.80, 0.36, -0.48, -0.60, -0.48, 0.64);
+// cloud detail finer than the map (cells from ~0.006 to ~0.0005 rad), filtered per pixel
+float detailAt(vec3 p, vec3 gx, vec3 gy) {
+  float a = textureGrad(uDetail, p * 9.0, gx * 9.0, gy * 9.0).r;
+  float b = textureGrad(uDetail, MR * p * 31.0, MR * gx * 31.0, MR * gy * 31.0).r;
+  return clamp((a * 0.6 + b * 0.4 - 0.5) * 1.8 + 0.5, 0.0, 1.0);
+}
+
+float ggxSpec(float nh, float nl, float nv, float a) {
+  float a2 = a * a;
+  float dd = nh * nh * (a2 - 1.0) + 1.0;
+  float k = a * 0.5;
+  float G = nl / (nl * (1.0 - k) + k) * nv / (nv * (1.0 - k) + k);
+  return a2 / (PI * dd * dd) * G / (4.0 * nv);
+}
+
+vec3 shadeSurface(vec3 ro, vec3 rd, float t, vec2 uv) {
+  vec3 pw = ro + rd * t;
+  vec3 nw = normalize(pw);
+  vec3 n = uRot * nw;
+  vec3 L = uRot * uSun;
+  vec3 V = uRot * (-rd);
+
+  vec3 gx = uRot * footprint(rayDir(uv + vec2(2.0 / uRes.x, 0.0)), rd, t, nw);
+  vec3 gy = uRot * footprint(rayDir(uv + vec2(0.0, 2.0 / uRes.y)), rd, t, nw);
+  float fp = max(length(gx), length(gy));
+  vec2 g1 = dLonlat(n, gx), g2 = dLonlat(n, gy);
+
+  vec3 t1 = normalize(cross(abs(n.y) < 0.99 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0), n));
+  vec3 t2 = cross(n, t1);
+  float eps = max(1.5 * uTexel, 0.6 * fp);
+
+  vec3 surf = textureGrad(uSurf, lonlat(n), g1, g2).rgb;            // already linear (sRGB texture)
+  float water = textureGrad(uWater, lonlat(n), g1, g2).r;
+  float c0 = cloudRemap(cloudTex(lonlat(n), g1, g2));
+  float cx = cloudRemap(cloudTex(lonlat(n + t1 * eps), g1, g2));
+  float cy = cloudRemap(cloudTex(lonlat(n + t2 * eps), g1, g2));
+  float land = 1.0 - water;
+  float ndlRaw = dot(n, L);
+
+  // --- cloud detail finer than the map: frayed edges, small bumps ---
+  float D0 = detailAt(n, gx, gy);
+  float epsD = max(0.0003, 0.5 * fp);
+  float D1 = detailAt(n + t1 * epsD, gx, gy);
+  float D2 = detailAt(n + t2 * epsD, gx, gy);
+  float edge = c0 * (1.0 - c0) * 4.0;                       // mostly on edges and thin veils
+  float cloud = clamp(c0 + (D0 - 0.5) * 0.45 * edge, 0.0, 1.0);
+  float dMask = smoothstep(0.03, 0.4, c0);
+
+  // --- ground: real colors (NASA), slightly darkened for a realistic albedo ---
+  vec3 alb = surf * 0.62;
+  vec3 ocean = vec3(0.0025, 0.009, 0.028);
+  alb = mix(alb, ocean, water);
+
+  vec3 sunT = extinction(sunDepth(nw * 1.004));   // slightly above the ground: softened terminator
+  sunT = mix(vec3(dot(sunT, vec3(0.3, 0.5, 0.2))), sunT, 0.5);
+  float lit = smoothstep(-0.03, 0.06, ndlRaw);
+
+  // cast shadows (on the ground and between clouds)
+  float baseLod = log2(max(fp, uTexel) / uTexel);
+  float jit = hash13(vec3(gl_FragCoord.xy, fract(uTime * 0.37) * 61.0 + 3.7));   // no "stair-step" shadows
+  float hc = max(cloudTop(cloud) + CH * 0.3 * (D0 - 0.5) * dMask, 0.0);
+  vec2 vis = cloudShadow(n, L, hc, baseLod, jit);
+
+  float ndl = max(ndlRaw, 0.0);
+  vec3 sky = vec3(0.02, 0.05, 0.12) * lit;
+  vec3 ground = alb * (sunT * ndl * SUN_E * vis.x + sky);
+
+  // --- ocean: sun glint on a rough sea (GGX) + sky reflection ---
+  float nv = max(dot(n, V), 1e-3);
+  float nl = max(ndlRaw, 0.0);
+  vec3 Hh = normalize(L + V);
+  float nh = max(dot(n, Hh), 0.0);
+  float Fh = 0.02 + 0.98 * pow(1.0 - max(dot(V, Hh), 0.0), 5.0);
+  float wind = vnoise(n * 9.0 + 2.3);                       // windier and calmer areas
+  float spec = ggxSpec(nh, nl, nv, mix(0.16, 0.32, wind)) * 1.6 + ggxSpec(nh, nl, nv, 0.55) * 0.15;
+  spec = min(spec * Fh, 40.0);
+  float Fv = 0.02 + 0.98 * pow(1.0 - nv, 5.0);
+  ground += (sunT * SUN_E * spec * vis.x + Fv * vec3(0.02, 0.045, 0.10) * lit) * water;
+
+  // --- clouds: shaded from the slope of the real cloud cover + detail + self-shadowing ---
+  vec2 gc = vec2(cx - c0, cy - c0) / eps;
+  vec2 gD = vec2(D1 - D0, D2 - D0) / epsD;
+  vec2 gt = CH * 2.0 * gc + CH * 0.35 * dMask * gD;
+  vec3 Nc = normalize(n - (gt.x * t1 + gt.y * t2));
+  float cdif = max((dot(Nc, L) + 0.35) / 1.35 * 1.1, 0.0);   // wrap lighting: diffuse clouds
+  float thick = mix(0.50, 0.92, smoothstep(0.05, 0.85, cloud));
+  // forward scattering: clouds light up when looking towards the sun (near the limb)
+  float muS = dot(-V, L);
+  thick *= mix(1.0, (1.0 - 0.36) / pow(1.0 + 0.36 - 1.2 * muS, 1.5), 0.45);
+  vec3 cloudCol = vec3(0.93, 0.95, 0.98) * sunT * SUN_E * cdif * thick * vis.y;
+  cloudCol += vec3(0.07, 0.11, 0.20) * thick * lit;   // bluish skylight in the shadows
+  cloudCol *= smoothstep(-0.08, 0.10, ndlRaw);
+  float ca = cloud;                                    // thin translucent veils
+  vec3 col = mix(ground, cloudCol, ca);
+
+  // --- night: city lights on land (not on ice), veiled by clouds ---
+  float night = 1.0 - smoothstep(-0.10, 0.02, ndlRaw);
+  float iceLike = smoothstep(0.35, 0.6, dot(surf, vec3(0.33)));
+  float pop = land * (1.0 - iceLike) * smoothstep(0.35, 0.65, vnoise(n * 45.0 + 1.3));
+  float ampC = 1.0 - smoothstep(0.4 / 700.0, 1.5 / 700.0, fp);
+  float town = smoothstep(0.62, 0.92, vnoise(n * 700.0 + 3.7) * 0.7 + vnoise(n * 2100.0 + 9.2) * 0.3);
+  float lights = pop * (0.10 + 1.6 * town * ampC);
+  col += vec3(1.0, 0.60, 0.26) * lights * 0.9 * night * (1.0 - 0.75 * ca);
+  return col;
+}
+
+vec3 starLayer(vec3 d, float scale, float thr, float size, float seed) {
+  vec3 g = d * scale;
+  vec3 id = floor(g);
+  vec3 f = fract(g) - 0.5;
+  float h = hash13(id + seed);
+  if (h < thr) return vec3(0.0);
+  vec3 off = (vec3(hash13(id + 1.3 + seed), hash13(id + 2.7 + seed), hash13(id + 5.1 + seed)) - 0.5) * 0.5;
+  float s = smoothstep(size, 0.0, length(f - off));
+  vec3 tint = mix(vec3(1.0, 0.86, 0.72), vec3(0.80, 0.88, 1.0), hash13(id + 7.7 + seed));
+  return s * tint * (0.2 + 0.8 * fract(h * 57.3));
+}
+
+vec3 aces(vec3 x) {
+  return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
+}
+
+void main() {
+  vec2 uv = vUv * 2.0 - 1.0;
+  vec3 rd = rayDir(uv);
+  vec3 ro = uCamPos;
+  vec2 hp = sphere(ro, rd, RP);
+  float tMax = 1e9;
+  vec3 col;
+  if (hp.x > 0.0) {
+    tMax = hp.x;
+    col = shadeSurface(ro, rd, hp.x, uv);
+  } else {
+    // sky: a few faint stars (Earth's glare hides the dimmest ones)
+    col = starLayer(rd, 120.0, 0.93, 0.22, 0.0) * 0.06 + starLayer(rd, 300.0, 0.90, 0.20, 17.0) * 0.025;
+  }
+  vec3 T;
+  vec3 ins = atmosphere(ro, rd, tMax, T);
+  col = col * T + ins;
+
+  col = aces(col * uExposure);
+  float l = dot(col, vec3(0.2126, 0.7152, 0.0722));
+  col = max(mix(vec3(l), col, 1.08), 0.0);
+  vec2 q = vUv - 0.5;
+  q.x *= uAspect;
+  col *= mix(1.0, smoothstep(1.1, 0.25, length(q)), 0.35);
+  col = pow(col, vec3(1.0 / 2.2));
+  col += (hash13(vec3(gl_FragCoord.xy, fract(uTime) * 917.0)) - 0.5) / 128.0;
+  fragColor = vec4(col * uFade, 1.0);
+}`;
+
+function compile(type, src) {
+  const s = gl.createShader(type);
+  gl.shaderSource(s, src);
+  gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+  return s;
+}
+function program(fs) {
+  const p = gl.createProgram();
+  gl.attachShader(p, compile(gl.VERTEX_SHADER, VS));
+  gl.attachShader(p, compile(gl.FRAGMENT_SHADER, fs));
+  gl.bindAttribLocation(p, 0, 'aPos');
+  gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+  const u = {};
+  const n = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS);
+  for (let i = 0; i < n; i++) {
+    const name = gl.getActiveUniform(p, i).name;
+    u[name] = gl.getUniformLocation(p, name);
+  }
+  return { p, u };
+}
+
+let progScene, progDetail;
+try {
+  progDetail = program(DETAIL_FS);
+  progScene = program(SCENE_FS);
+} catch (e) {
+  console.error(e);
+  document.getElementById('msg').hidden = false;
+  return;
+}
+
+const vao = gl.createVertexArray();
+gl.bindVertexArray(vao);
+gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+gl.enableVertexAttribArray(0);
+gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+
+// ---------------------------------------------------------------------------
+// Earth textures: NASA Blue Marble imagery (surface) and cloud map,
+// 8K on desktop, 4K on small screens or limited GPUs (?tex=4k to force)
+// ---------------------------------------------------------------------------
+const maxTex = gl.getParameter(gl.MAX_TEXTURE_SIZE);
+const bigScreen = Math.max(screen.width, screen.height) * (window.devicePixelRatio || 1) >= 1600;
+const TEX_K = params.get('tex') === '4k' || maxTex < 8192 || !bigScreen ? 4 : 8;
+const TEX_W = TEX_K * 1024;
+const aniso = gl.getExtension('EXT_texture_filter_anisotropic');
+
+function makeMapTexture(img, internal, format) {
+  const tex = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, tex);
+  gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+  gl.texImage2D(gl.TEXTURE_2D, 0, internal, format, gl.UNSIGNED_BYTE, img);
+  gl.generateMipmap(gl.TEXTURE_2D);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT);           // longitude: wrap around
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  if (aniso) gl.texParameterf(gl.TEXTURE_2D, aniso.TEXTURE_MAX_ANISOTROPY_EXT,
+    Math.min(8, gl.getParameter(aniso.MAX_TEXTURE_MAX_ANISOTROPY_EXT)));
+  return tex;
+}
+function loadImage(url) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => (img.decode ? img.decode().catch(() => {}) : Promise.resolve()).then(() => resolve(img));
+    img.onerror = () => reject(new Error('Image not found: ' + url));
+    img.src = url;
+  });
+}
+
+const maps = { surf: null, cloud: null, water: null };
+let readyAt = -1;
+Promise.all([
+  loadImage(`textures/surface_${TEX_K}k.jpg`),
+  loadImage(`textures/clouds_${TEX_K}k.jpg`),
+  loadImage(`textures/water_${TEX_K}k.png`)
+]).then(([surf, cloud, water]) => {
+  try {
+    maps.surf = makeMapTexture(surf, gl.SRGB8_ALPHA8, gl.RGBA);
+    maps.cloud = makeMapTexture(cloud, gl.R8, gl.RED);
+    maps.water = makeMapTexture(water, gl.R8, gl.RED);
+  } catch (e) {
+    // when the file is opened directly (file://), the browser refuses images in WebGL
+    throw new Error('Textures rejected by the browser: open the page through a web server.');
+  }
+  readyAt = performance.now();
+  document.getElementById('loading').hidden = true;
+}).catch(err => {
+  console.error(err);
+  const m = document.getElementById('msg');
+  m.textContent = err.message;
+  m.hidden = false;
+  document.getElementById('loading').hidden = true;
+});
+
+// 3D cloud detail texture: computed in one go (it's small)
+const detailFB = gl.createFramebuffer();
+const DET_N = 128;
+const detailTex = gl.createTexture();
+gl.bindTexture(gl.TEXTURE_3D, detailTex);
+gl.texStorage3D(gl.TEXTURE_3D, Math.log2(DET_N) + 1, gl.R8, DET_N, DET_N, DET_N);
+gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_S, gl.REPEAT);
+gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_T, gl.REPEAT);
+gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_R, gl.REPEAT);
+gl.bindFramebuffer(gl.FRAMEBUFFER, detailFB);
+gl.viewport(0, 0, DET_N, DET_N);
+gl.useProgram(progDetail.p);
+gl.uniform1f(progDetail.u.uN, DET_N);
+for (let z = 0; z < DET_N; z++) {
+  gl.framebufferTextureLayer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, detailTex, 0, z);
+  gl.uniform1f(progDetail.u.uLayer, z);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+}
+gl.generateMipmap(gl.TEXTURE_3D);
+gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+
+// ---------------------------------------------------------------------------
+// Render target (adaptive resolution, then upscaled to screen size)
+// ---------------------------------------------------------------------------
+let target = null, sceneW = 0, sceneH = 0;
+let renderScale = Number.isFinite(forcedQ) ? Math.max(0.2, Math.min(1, forcedQ)) : 0.75;
+
+function buildTarget() {
+  const w = Math.max(16, Math.round(canvas.width * renderScale));
+  const h = Math.max(16, Math.round(canvas.height * renderScale));
+  if (target && w === sceneW && h === sceneH) return;
+  if (target) { gl.deleteTexture(target.tex); gl.deleteFramebuffer(target.fb); }
+  sceneW = w; sceneH = h;
+  const tex = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, tex);
+  gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, w, h);
+  const fb = gl.createFramebuffer();
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+  target = { tex, fb };
+}
+
+let cssW = 0, cssH = 0;
+function resize() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const w = window.innerWidth, h = window.innerHeight;
+  if (w === cssW && h === cssH && canvas.width === Math.round(w * dpr)) return;
+  cssW = w; cssH = h;
+  canvas.width = Math.round(w * dpr);
+  canvas.height = Math.round(h * dpr);
+  buildTarget();
+}
+
+// ---------------------------------------------------------------------------
+// Camera, sun and Earth rotation
+// ---------------------------------------------------------------------------
+const v3 = {
+  add: (a, b) => [a[0] + b[0], a[1] + b[1], a[2] + b[2]],
+  sub: (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]],
+  mul: (a, s) => [a[0] * s, a[1] * s, a[2] * s],
+  dot: (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2],
+  cross: (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]],
+  norm: a => { const l = Math.hypot(a[0], a[1], a[2]) || 1; return [a[0] / l, a[1] / l, a[2] / l]; }
+};
+// 3x3 matrices stored row by row
+const m3 = {
+  mul: (a, b) => {
+    const r = new Array(9);
+    for (let i = 0; i < 3; i++) for (let j = 0; j < 3; j++)
+      r[i * 3 + j] = a[i * 3] * b[j] + a[i * 3 + 1] * b[3 + j] + a[i * 3 + 2] * b[6 + j];
+    return r;
+  },
+  T: a => [a[0], a[3], a[6], a[1], a[4], a[7], a[2], a[5], a[8]],
+  axis: (k, ang) => {
+    const [x, y, z] = k, c = Math.cos(ang), s = Math.sin(ang), C = 1 - c;
+    return [c + x * x * C, x * y * C - z * s, x * z * C + y * s,
+            y * x * C + z * s, c + y * y * C, y * z * C - x * s,
+            z * x * C - y * s, z * y * C + x * s, c + z * z * C];
+  },
+  apply: (m, v) => [m[0] * v[0] + m[1] * v[1] + m[2] * v[2], m[3] * v[0] + m[4] * v[1] + m[5] * v[2], m[6] * v[0] + m[7] * v[1] + m[8] * v[2]]
+};
+
+// polar axis tilted (~23°), starting orientation chosen to show a continent
+const AXIS = v3.norm([-0.30, 0.93, 0.21]);
+const TILT = m3.axis(v3.norm(v3.cross([0, 1, 0], AXIS)), Math.acos(AXIS[1]));
+const THETA0 = 8.49;                // start above oceanic cloud bands
+
+const pointer = { x: 0, y: 0, sx: 0, sy: 0 };
+window.addEventListener('pointermove', e => {
+  pointer.x = (e.clientX / window.innerWidth) * 2 - 1;
+  pointer.y = (e.clientY / window.innerHeight) * 2 - 1;
+}, { passive: true });
+
+// camera frame for a slight (yaw, pitch) variation around the base framing
+function cameraBasis(yaw, pitchOff, roll, aspect) {
+  const pos = [0, 0, CAM_DIST];
+  const f0 = v3.norm(v3.mul(pos, -1));
+  const r0 = v3.norm(v3.cross(f0, [0, 1, 0]));
+  const u0 = v3.cross(r0, f0);
+  // look just below the horizon: the limb crosses the frame
+  const portrait = aspect < 1;
+  const pitch = Math.asin(1 / CAM_DIST) - (portrait ? PITCH_DOWN * 1.5 : PITCH_DOWN) + pitchOff;
+  let fwd = v3.add(v3.mul(f0, Math.cos(pitch)), v3.mul(u0, Math.sin(pitch)));
+  let up = v3.sub(v3.mul(u0, Math.cos(pitch)), v3.mul(f0, Math.sin(pitch)));
+  let right = r0;
+  // yaw: shifts the planet to the left
+  const cy = Math.cos(yaw), sy = Math.sin(yaw);
+  fwd = v3.add(v3.mul(fwd, cy), v3.mul(right, sy));
+  right = v3.norm(v3.cross(fwd, up));
+  // roll: the limb slopes down to the right
+  const c = Math.cos(roll), s = Math.sin(roll);
+  return {
+    pos, fwd,
+    right: v3.add(v3.mul(right, c), v3.mul(up, s)),
+    up: v3.sub(v3.mul(up, c), v3.mul(right, s))
+  };
+}
+
+const cam = { pos: [0, 0, CAM_DIST], fwd: [0, 0, -1], right: [1, 0, 0], up: [0, 1, 0], tanF: 0.45, aspect: 1, sun: [0, 1, 0] };
+// framing (like the reference photo: the limb crosses the frame, sloping down to the right)
+const PITCH_DOWN = 0.045;               // the line of sight dips below the horizon by this angle
+const BASE_YAW = 0.20, BASE_ROLL = 0.30;
+const FOV_K = 0.85;                    // < 1: zoom in
+// sun placed as in the photo, in the upper-right corner (just out of frame)
+const SUN_SX = 0.97, SUN_SY = 1.08;
+
+function updateCamera(t) {
+  pointer.sx += (pointer.x - pointer.sx) * 0.03;
+  pointer.sy += (pointer.y - pointer.sy) * 0.03;
+  const aspect = cssW / cssH;
+  const tanF = FOV_K * (aspect < 1 ? Math.min(0.48 / aspect, 1.0) : Math.max(0.36, 0.50 - 0.08 * (aspect - 1)));
+
+  // fixed sun (independent of mouse movement), towards the upper-right corner
+  const b = cameraBasis(BASE_YAW, 0, BASE_ROLL, aspect);
+  cam.sun = v3.norm(v3.add(b.fwd, v3.add(v3.mul(b.right, SUN_SX * aspect * tanF), v3.mul(b.up, SUN_SY * tanF))));
+
+  const k = cameraBasis(
+    BASE_YAW + pointer.sx * 0.025 + 0.012 * Math.sin(t * 0.05),
+    -pointer.sy * 0.015 + 0.006 * Math.sin(t * 0.07 + 1.0),
+    BASE_ROLL + 0.01 * Math.sin(t * 0.04), aspect);
+  Object.assign(cam, k, { tanF, aspect });
+}
+
+function earthRotation(t) {
+  const theta = THETA0 + 2 * Math.PI * SPEED * t / ROT_PERIOD;
+  // world -> Earth: undo the spin, then the tilt
+  return m3.mul(m3.T(TILT), m3.axis(AXIS, -theta));
+}
+
+// ---------------------------------------------------------------------------
+// Render loop
+// ---------------------------------------------------------------------------
+let frames = 0, accTime = 0, lastNow = 0, lastAdjust = 0;
+const start = performance.now();
+
+function adaptQuality(now, dtMs) {
+  if (Number.isFinite(forcedQ)) return;
+  frames++; accTime += dtMs;
+  if (now - lastAdjust < 1500 || frames < 20) return;
+  const avg = accTime / frames;
+  frames = 0; accTime = 0; lastAdjust = now;
+  if (avg > 24 && renderScale > 0.35) { renderScale = Math.max(0.35, renderScale * 0.85); buildTarget(); }
+  else if (avg < 17.5 && renderScale < 1) { renderScale = Math.min(1, renderScale * 1.06); buildTarget(); }
+}
+
+function frame(now) {
+  requestAnimationFrame(frame);
+  resize();
+  const dtMs = lastNow ? now - lastNow : 16;
+  lastNow = now;
+  if (document.hidden) return;
+
+  gl.bindVertexArray(vao);
+  if (readyAt < 0) {
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.viewport(0, 0, canvas.width, canvas.height);
+    gl.clearColor(0, 0, 0, 1);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    return;
+  }
+  if (now - readyAt > 3000) adaptQuality(now, dtMs);
+
+  const t = (now - start) * 0.001 + T_OFFSET;
+  updateCamera(t);
+
+  gl.useProgram(progScene.p);
+  const U = progScene.u;
+  [[maps.surf, U.uSurf], [maps.cloud, U.uCloud], [maps.water, U.uWater]].forEach(([tex, loc], i) => {
+    gl.activeTexture(gl.TEXTURE0 + i);
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.uniform1i(loc, i);
+  });
+  gl.activeTexture(gl.TEXTURE3);
+  gl.bindTexture(gl.TEXTURE_3D, detailTex);
+  gl.uniform1i(U.uDetail, 3);
+  gl.activeTexture(gl.TEXTURE0);
+  gl.uniformMatrix3fv(U.uRot, true, earthRotation(t));
+  gl.uniform3fv(U.uCamPos, cam.pos);
+  gl.uniform3fv(U.uCamRight, cam.right);
+  gl.uniform3fv(U.uCamUp, cam.up);
+  gl.uniform3fv(U.uCamFwd, cam.fwd);
+  gl.uniform3fv(U.uSun, cam.sun);
+  gl.uniform1f(U.uTanF, cam.tanF);
+  gl.uniform1f(U.uAspect, cam.aspect);
+  gl.uniform1f(U.uTime, t);
+  gl.uniform1f(U.uTexel, 2 * Math.PI / TEX_W);
+  gl.uniform1f(U.uExposure, EXPOSURE);
+  gl.uniform2f(U.uRes, sceneW, sceneH);
+  const fade = Math.min(1, (now - readyAt) / 2500);
+  gl.uniform1f(U.uFade, fade * fade * (3 - 2 * fade));
+
+  gl.bindFramebuffer(gl.FRAMEBUFFER, target.fb);
+  gl.viewport(0, 0, sceneW, sceneH);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+  // upscale to screen size
+  gl.bindFramebuffer(gl.READ_FRAMEBUFFER, target.fb);
+  gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
+  gl.blitFramebuffer(0, 0, sceneW, sceneH, 0, 0, canvas.width, canvas.height, gl.COLOR_BUFFER_BIT, gl.LINEAR);
+}
+
+window.addEventListener('dblclick', () => {
+  if (!document.fullscreenElement) document.documentElement.requestFullscreen?.().catch(() => {});
+  else document.exitFullscreen?.();
+});
+
+resize();
+requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>

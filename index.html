@@ -1,782 +1,172 @@
 <!DOCTYPE html>
-<html lang="fr">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>Trou noir</title>
-<meta name="description" content="Un trou noir et son disque d'accrétion, rendus en temps réel avec WebGL2.">
-<meta name="theme-color" content="#000000">
+<meta name="color-scheme" content="dark">
+<title>WebGL Experiments</title>
+<meta name="description" content="Real-time WebGL renderings: black holes and the Earth seen from orbit.">
 <style>
-  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
-  canvas { position: fixed; inset: 0; width: 100%; height: 100%; display: block; }
-  #fx { pointer-events: none; }
-  #msg {
-    position: fixed; inset: 0; display: grid; place-items: center; padding: 2rem;
-    color: #d9a45b; font: 16px/1.5 system-ui, sans-serif; text-align: center;
+  :root {
+    --bg: #05060a;
+    --card: #0d0f16;
+    --line: rgba(255, 255, 255, 0.08);
+    --text: #e8e6e1;
+    --muted: #9a978f;
+    --accent: #f0b46a;
   }
-  #msg[hidden] { display: none; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; background: var(--bg); color: var(--text); }
+  body {
+    font: 400 16px/1.55 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    min-height: 100vh;
+    padding: max(48px, env(safe-area-inset-top)) 24px max(40px, env(safe-area-inset-bottom));
+    background:
+      radial-gradient(1200px 600px at 85% -10%, rgba(240, 180, 106, 0.08), transparent 60%),
+      radial-gradient(900px 500px at -10% 110%, rgba(80, 140, 230, 0.07), transparent 60%),
+      var(--bg);
+  }
+  main { max-width: 1120px; margin: 0 auto; }
+  header { margin-bottom: 40px; }
+  h1 {
+    margin: 0 0 8px;
+    font-weight: 300;
+    font-size: clamp(28px, 4vw, 40px);
+    letter-spacing: 0.02em;
+  }
+  header p { margin: 0; color: var(--muted); max-width: 60ch; }
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+    gap: 24px;
+    list-style: none;
+    margin: 0;
+    padding: 0;
+  }
+  .card {
+    display: flex;
+    flex-direction: column;
+    height: 100%;
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 14px;
+    overflow: hidden;
+    color: inherit;
+    text-decoration: none;
+    transition: transform 0.25s ease, border-color 0.25s ease, box-shadow 0.25s ease;
+  }
+  .card:hover, .card:focus-visible {
+    transform: translateY(-3px);
+    border-color: rgba(240, 180, 106, 0.45);
+    box-shadow: 0 14px 40px rgba(0, 0, 0, 0.5);
+    outline: none;
+  }
+  .thumb {
+    aspect-ratio: 16 / 10;
+    background: #000;
+    overflow: hidden;
+  }
+  .thumb img {
+    display: block;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    transition: transform 0.6s ease;
+  }
+  .card:hover .thumb img { transform: scale(1.04); }
+  .body { padding: 18px 20px 20px; display: flex; flex-direction: column; gap: 8px; flex: 1; }
+  section + section { margin-top: 48px; }
+  section > h2 {
+    margin: 0 0 18px;
+    font-size: 13px;
+    font-weight: 500;
+    letter-spacing: 0.16em;
+    text-transform: uppercase;
+    color: var(--muted);
+  }
+  .body h3 { margin: 0; font-size: 19px; font-weight: 500; }
+  .version {
+    align-self: flex-start;
+    padding: 2px 8px;
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    color: var(--muted);
+    font: 12px/1.5 ui-monospace, SFMono-Regular, Consolas, monospace;
+  }
+  .body p { margin: 0; color: var(--muted); font-size: 14.5px; flex: 1; }
+  .open {
+    margin-top: 6px;
+    color: var(--accent);
+    font-size: 13px;
+    letter-spacing: 0.12em;
+    text-transform: uppercase;
+  }
+  footer {
+    margin-top: 48px;
+    color: var(--muted);
+    font-size: 13px;
+  }
+  footer a { color: var(--muted); }
+  @media (prefers-reduced-motion: reduce) {
+    .card, .thumb img { transition: none; }
+  }
 </style>
 </head>
 <body>
-<canvas id="gl"></canvas>
-<canvas id="fx"></canvas>
-<div id="msg" hidden>Votre navigateur ne prend pas en charge WebGL2,<br>nécessaire pour afficher le trou noir.</div>
-
-<script>
-(() => {
-'use strict';
-
-// ---------------------------------------------------------------------------
-// Paramètres partagés entre le shader et les particules
-// ---------------------------------------------------------------------------
-const KROT = 1.4;                                  // rotation képlérienne : omega = KROT * r^-1.5
-const CLOUD_OMEGA = KROT * Math.pow(11, -1.5);     // rotation (rigide) de la couche de nuages
-const SHADOW_R = 2.6;                              // rayon apparent de l'ombre (rayons de Schwarzschild)
-const PERIOD = 30;                                 // durée de vie d'une couche de stries
-const diskH = r => 0.035 + 0.012 * r * Math.sqrt(r);
-
-const glCanvas = document.getElementById('gl');
-const fxCanvas = document.getElementById('fx');
-const gl = glCanvas.getContext('webgl2', {
-  antialias: false, alpha: false, depth: false, stencil: false,
-  premultipliedAlpha: false, powerPreference: 'high-performance'
-});
-if (!gl) { document.getElementById('msg').hidden = false; return; }
-const ctx = fxCanvas.getContext('2d');
-
-const params = new URLSearchParams(location.search);
-const forcedQ = parseFloat(params.get('q'));
-const BLOOM = params.has('bloom') ? parseFloat(params.get('bloom')) : 1;
-const floatOK = !!gl.getExtension('EXT_color_buffer_float');
-
-// ---------------------------------------------------------------------------
-// Shaders
-// ---------------------------------------------------------------------------
-const VS = `#version 300 es
-in vec2 aPos;
-out vec2 vUv;
-void main() { vUv = aPos * 0.5 + 0.5; gl_Position = vec4(aPos, 0.0, 1.0); }`;
-
-const SCENE_FS = `#version 300 es
-precision highp float;
-precision highp sampler3D;
-in vec2 vUv;
-out vec4 fragColor;
-
-uniform float uTime, uCloudAng;
-uniform vec4 uLayers;          // tau0, tau1, w0, w1
-uniform float uWn;
-uniform vec3 uCamPos, uCamRight, uCamUp, uCamFwd, uSrcDir;
-uniform float uTanF, uAspect, uOutScale;
-uniform sampler3D uNoise;      // R : bruit lisse, G : bruit cellulaire (Worley) "chou-fleur"
-uniform int uMaxSteps;
-
-#define TAU 6.28318531
-const float RIN = 2.0;
-const float ROUT = 27.0;
-const float KROT = ${KROT.toFixed(4)};
-const float ABSORB = 1.5;
-const float CLOUD_IN = 4.5;   // début de la couche de nuages
-const float THIN_OUT = 10.0;  // fin du disque fin strié
-
-float diskH(float r) { return 0.035 + 0.012 * r * sqrt(r); }
-
-vec3 palette(float t) {
-  vec3 c = mix(vec3(0.28, 0.08, 0.02), vec3(1.00, 0.36, 0.06), smoothstep(0.0, 0.45, t));
-  c = mix(c, vec3(1.00, 0.66, 0.30), smoothstep(0.40, 0.85, t));
-  c = mix(c, vec3(1.00, 0.93, 0.80), smoothstep(0.85, 1.35, t));
-  return c;
-}
-
-// Stries du disque intérieur : coordonnées polaires, très étirées le long de l'orbite.
-float striNoise(float r, float phi, float omega, float tau, float seed) {
-  // échantillonnage sur un cercle de la texture : longues stries concentriques, sans couture
-  float a = phi + omega * tau;
-  vec2 cs = vec2(cos(a), sin(a));
-  float lr = log(r);
-  float v = texture(uNoise, vec3(cs * 0.06 + seed, lr * 2.2 + seed * 0.3)).r * 0.40;
-  v += texture(uNoise, vec3(cs * 0.11 + seed + 0.31, lr * 5.0 + 0.17)).r * 0.28;
-  v += texture(uNoise, vec3(cs * 0.20 + seed + 0.57, lr * 11.0 + 0.43)).r * 0.19;
-  v += texture(uNoise, vec3(cs * 0.36 + seed + 0.11, lr * 23.0 + 0.71)).r * 0.13;
-  return v;
-}
-
-// Fumée : champ de densité doux, déformé par des volutes qui évoluent lentement.
-vec3 smokeCoord(vec3 p) {
-  float c = cos(uCloudAng), s = sin(uCloudAng);
-  vec2 q = vec2(c * p.x - s * p.z, s * p.x + c * p.z);
-  vec3 u = vec3(q.x * 0.16, p.y * 0.30, q.y * 0.16);
-  vec2 wp = texture(uNoise, u * 0.5 + vec3(0.13, 0.41 + uTime * 0.006, 0.77)).rg - 0.5;
-  u.xz += wp * 0.2;
-  u.y += (wp.x - wp.y) * 0.1;
-  return u;
-}
-// fine = détail complet (rayon principal) ; sinon version allégée (marche vers la lumière)
-// Forme « cotonneuse » : bruit cellulaire inversé = boules rondes, petites boules sur les grosses.
-float smokeDensity(vec3 p, float rc, bool fine) {
-  vec3 u = smokeCoord(p);
-  float yn = p.y / diskH(rc);
-  float base = texture(uNoise, u * 0.6).r;                                     // couverture : grandes masses
-  float bil = texture(uNoise, u * 1.3 + vec3(0.11, 0.53, 0.29)).g;             // grosses boules
-  float shape = base * 0.4 + bil * 0.75;
-  if (fine) {
-    shape += (texture(uNoise, u * 3.1 + vec3(0.71, 0.23, 0.47)).g - 0.5) * 0.22;   // boules moyennes
-    shape += (texture(uNoise, u * 7.3 + vec3(0.30, 0.60, 0.10)).g - 0.5) * 0.08;   // grain fin
-  }
-  // sommets arrondis : la couverture diminue avec l'altitude
-  shape -= 0.16 * max(yn, 0.0) * max(yn, 0.0) + 0.05 * yn * yn;
-  return clamp((shape - 0.52) * 10.0, 0.0, 1.5);
-}
-float phaseHG(float c, float g) {   // Henyey-Greenstein, normalisée (isotrope = 1)
-  return (1.0 - g * g) / pow(1.0 + g * g - 2.0 * g * c, 1.5);
-}
-
-float hash13(vec3 p3) {
-  p3 = fract(p3 * 0.1031);
-  p3 += dot(p3, p3.zyx + 31.32);
-  return fract((p3.x + p3.y) * p3.z);
-}
-
-vec3 starLayer(vec3 d, float scale, float thr, float size, float seed) {
-  vec3 g = d * scale;
-  vec3 id = floor(g);
-  vec3 f = fract(g) - 0.5;
-  float h = hash13(id + seed);
-  if (h < thr) return vec3(0.0);
-  vec3 off = (vec3(hash13(id + 1.3 + seed), hash13(id + 2.7 + seed), hash13(id + 5.1 + seed)) - 0.5) * 0.5;
-  float s = smoothstep(size, 0.0, length(f - off));
-  float tw = 0.75 + 0.25 * sin(uTime * (1.0 + h * 4.0) + h * 91.0);
-  vec3 tint = mix(vec3(1.0, 0.82, 0.62), vec3(0.85, 0.88, 1.0), hash13(id + 7.7 + seed) * 0.6);
-  return s * tw * tint * (0.3 + 0.7 * fract(h * 57.3));
-}
-
-// Ciel : tout ce qui est ici est vu à travers la lentille gravitationnelle (étoiles étirées en arcs)
-vec3 background(vec3 d) {
-  vec3 col = vec3(0.005, 0.003, 0.0015);
-  // Voie lactée : bande de poussière et d'étoiles
-  float b = dot(d, normalize(vec3(0.35, 1.0, -0.25)));
-  float band = exp(-b * b * 14.0);
-  float n = texture(uNoise, d * 0.6 + 0.2).r * 0.6 + texture(uNoise, d * 1.7 + 0.5).r * 0.4;
-  float dust = texture(uNoise, d * 2.3 + 0.8).g;
-  col += vec3(0.045, 0.022, 0.009) * band * smoothstep(0.35, 0.8, n) * (0.4 + 0.6 * dust);
-  col += vec3(0.01, 0.005, 0.002) * smoothstep(0.45, 0.85, n);
-  col += starLayer(d, 70.0, 0.90 - 0.06 * band, 0.28, 0.0) * 1.6;
-  col += starLayer(d, 190.0, 0.88 - 0.08 * band, 0.22, 17.0) * 0.3;
-  // source presque alignée derrière le trou noir : son image devient un anneau d'Einstein
-  float a2 = max(0.0, 2.0 * (1.0 - dot(d, uSrcDir)));   // ≈ angle au carré
-  col += vec3(1.0, 0.85, 0.65) * (exp(-a2 / 5.0e-5) * 7.0 + exp(-a2 / 1.0e-3) * 0.12);
-  return col;
-}
-
-void main() {
-  vec2 uv = vUv * 2.0 - 1.0;
-  vec3 rd = normalize(uCamFwd + uv.x * uAspect * uTanF * uCamRight + uv.y * uTanF * uCamUp);
-  vec3 p = uCamPos;
-  vec3 v = rd;
-  vec3 hv = cross(p, v);
-  float h2 = dot(hv, hv);
-
-  vec3 col = vec3(0.0);
-  float T = 1.0;
-  float jitter = 0.15 + 0.85 * hash13(vec3(gl_FragCoord.xy, 7.31));
-  int state = 0;   // 0 : pas fini, 1 : échappé, 2 : avalé
-  float minR = 1e9;
-
-  for (int i = 0; i < 700; i++) {
-    if (i >= uMaxSteps) break;
-    float r2 = dot(p, p);
-    float r = sqrt(r2);
-    minR = min(minR, r);
-    if (r < 1.0) { state = 2; break; }
-    if (r > 60.0 && dot(p, v) > 0.0) { state = 1; break; }
-
-    float rc = length(p.xz);
-    float hh = diskH(rc);
-    float dt = r * mix(0.02, 0.07, smoothstep(1.5, 4.5, r));
-    if (rc < ROUT + 2.0 && rc > CLOUD_IN - 1.0) dt = min(dt, max(abs(p.y) - 2.5 * hh, 0.0) + 0.02 + 0.012 * rc);
-    if (i == 0) dt *= jitter;
-
-    // --- fumée volumétrique : diffusion de la lumière du disque intérieur ---
-    if (abs(p.y) < 2.5 * hh && rc < ROUT && rc > CLOUD_IN) {
-      float radial = smoothstep(CLOUD_IN, CLOUD_IN + 4.0, rc) * (1.0 - smoothstep(ROUT * 0.6, ROUT, rc));
-      // la partie lointaine du disque (derrière le trou noir) reste sombre, comme dans la vidéo
-      float camD = length(p - uCamPos);
-      radial *= mix(1.0, smoothstep(28.0, 16.0, camD), smoothstep(9.0, 14.0, rc));
-      if (radial > 0.003) {
-        float dens = smokeDensity(p, rc, true) * radial;
-        if (dens > 0.004) {
-          float tr = RIN / rc;
-          vec3 L = normalize(vec3(-p.x, rc * 0.6, -p.z));   // lumière assez rasante : ombres portées longues
-          // marche vers la lumière (3 échantillons de plus en plus espacés)
-          float ls = 0.22 + 0.025 * rc;
-          vec3 q1 = p + L * ls;
-          vec3 q2 = p + L * ls * 2.5;
-          vec3 q3 = p + L * ls * 5.0;
-          vec3 q4 = p + L * ls * 9.0;
-          float od = ls * (smokeDensity(q1, length(q1.xz), false)
-                         + 1.5 * smokeDensity(q2, length(q2.xz), false)
-                         + 2.5 * smokeDensity(q3, length(q3.xz), false)
-                         + 3.5 * smokeDensity(q4, length(q4.xz), false));
-          vec3 Tl = exp(-od * 2.6 * vec3(0.6, 1.25, 2.3));       // absorption chromatique : rouge en profondeur
-          float powder = 1.0 - exp(-od * 2.0);
-          // modelé de chaque boule : dérivée de la densité vers la lumière
-          vec3 q0 = p + L * 0.14;
-          float dif = clamp((dens / radial - smokeDensity(q0, length(q0.xz), false)) * 2.0 + 0.4, 0.0, 1.0);                      // bords tournés vers la lumière plus sombres
-          float phase = mix(1.0, phaseHG(dot(L, normalize(v)), 0.45), 0.35);
-          vec3 lightCol = vec3(1.0, 0.30, 0.055) * (0.08 + 3.0 * pow(tr, 1.25));
-          vec3 S = lightCol * Tl * phase * mix(1.0, powder, 0.45) * (0.25 + 0.75 * dif);
-          S += vec3(0.026, 0.0065, 0.0012) * (0.2 + 0.8 * smoothstep(-1.5, 2.0, p.y / hh));   // ambiante : plus claire en haut
-          S += palette(0.5 + tr) * 4.0 * pow(tr, 3.0) * dens;      // gaz chaud près du centre
-          float ext = exp(-dens * dt * 3.5);
-          col += T * S * (1.0 - ext);
-          T *= ext;
-          if (T < 0.01) break;
-        }
-      }
-    }
-
-    vec3 pOld = p;
-    vec3 acc = -1.5 * h2 * p / (r2 * r2 * r);
-    v += acc * dt;
-    p += v * dt;
-
-    // --- disque intérieur fin : échantillonné exactement à la traversée du plan ---
-    if (pOld.y * p.y < 0.0) {
-      vec3 pc = mix(pOld, p, pOld.y / (pOld.y - p.y));
-      float rx = length(pc.xz);
-      if (rx > RIN - 0.1 && rx < THIN_OUT) {
-        float phi = atan(pc.z, pc.x);
-        float omega = KROT * pow(rx, -1.5);
-        float s0 = striNoise(rx, phi, omega, uLayers.x, 0.0);
-        float s1 = striNoise(rx, phi, omega, uLayers.y, 0.5);
-        float s = (uLayers.z * (s0 - 0.5) + uLayers.w * (s1 - 0.5)) * uWn + 0.5;
-        float st = smoothstep(0.28, 0.75, s);
-        float tr = RIN / rx;
-        vec3 vdir = normalize(vec3(pc.z, 0.0, -pc.x));
-        float beta = min(0.6, sqrt(0.5 / rx));
-        float g = clamp(sqrt(1.0 - beta * beta) / (1.0 - beta * dot(vdir, -normalize(v))), 0.7, 1.25);
-        float temp = pow(tr, 0.8) * 1.35 * mix(1.0, g, 0.3) * (0.75 + 0.4 * st);
-        float I = 7.5 * pow(tr, 1.7) * pow(g, 1.5) * (0.45 + 1.0 * st * st);
-        float edge = smoothstep(RIN - 0.1, RIN + 0.2, rx) * (1.0 - smoothstep(THIN_OUT - 4.0, THIN_OUT, rx));
-        float alpha = edge * clamp(0.7 + 0.35 * st, 0.0, 1.0);
-        col += T * alpha * palette(temp) * I;
-        T *= 1.0 - alpha;
-        if (T < 0.01) break;
-      }
-    }
-  }
-  if (state == 1) {
-    col += T * T * background(normalize(v));   // T² : le ciel transparaît peu à travers la fumée
-    // anneau de photons : liseré net + halo, pour les rayons qui ont frôlé la sphère de photons
-    float rr = minR - 1.5;
-    col += T * (exp(-rr * rr * 40.0) * vec3(1.0, 0.8, 0.55) * 1.2 + exp(-rr * rr * 1.5) * vec3(1.0, 0.5, 0.2) * 0.06);
-  }
-  else if (state == 2) col += T * vec3(0.016, 0.008, 0.0025);   // voile de poussière devant l'ombre
-  fragColor = vec4(col * uOutScale, 1.0);
-}`;
-
-
-// Bloom : filtre "dual Kawase"
-const DOWN_FS = `#version 300 es
-precision highp float;
-in vec2 vUv;
-out vec4 fragColor;
-uniform sampler2D uTex;
-uniform vec2 uTexel;
-uniform float uPrefilter, uInvScale;
-vec3 pre(vec3 c) {
-  if (uPrefilter < 0.5) return c;
-  vec3 h = c * uInvScale;
-  float l = max(h.r, max(h.g, h.b));
-  float k = max(l - 0.9, 0.0);
-  return c * (k / max(l, 1e-4));
-}
-void main() {
-  vec2 o = uTexel;
-  vec3 s = pre(texture(uTex, vUv).rgb) * 4.0;
-  s += pre(texture(uTex, vUv + vec2(-o.x, -o.y)).rgb);
-  s += pre(texture(uTex, vUv + vec2( o.x, -o.y)).rgb);
-  s += pre(texture(uTex, vUv + vec2(-o.x,  o.y)).rgb);
-  s += pre(texture(uTex, vUv + vec2( o.x,  o.y)).rgb);
-  fragColor = vec4(s / 8.0, 1.0);
-}`;
-
-const UP_FS = `#version 300 es
-precision highp float;
-in vec2 vUv;
-out vec4 fragColor;
-uniform sampler2D uTex;
-uniform vec2 uTexel;
-void main() {
-  vec2 h = uTexel;
-  vec3 s = texture(uTex, vUv + vec2(-2.0 * h.x, 0.0)).rgb;
-  s += texture(uTex, vUv + vec2(-h.x,  h.y)).rgb * 2.0;
-  s += texture(uTex, vUv + vec2(0.0,  2.0 * h.y)).rgb;
-  s += texture(uTex, vUv + vec2( h.x,  h.y)).rgb * 2.0;
-  s += texture(uTex, vUv + vec2( 2.0 * h.x, 0.0)).rgb;
-  s += texture(uTex, vUv + vec2( h.x, -h.y)).rgb * 2.0;
-  s += texture(uTex, vUv + vec2(0.0, -2.0 * h.y)).rgb;
-  s += texture(uTex, vUv + vec2(-h.x, -h.y)).rgb * 2.0;
-  fragColor = vec4(s / 12.0, 1.0);
-}`;
-
-const COMPOSITE_FS = `#version 300 es
-precision highp float;
-in vec2 vUv;
-out vec4 fragColor;
-uniform sampler2D uScene, uBloom;
-uniform float uInvScale, uTime, uFade, uBloomK;
-uniform vec2 uRes;
-vec3 aces(vec3 x) {
-  return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
-}
-float hash(vec2 p) {
-  vec3 p3 = fract(vec3(p.xyx) * 0.1031);
-  p3 += dot(p3, p3.yzx + 33.33);
-  return fract((p3.x + p3.y) * p3.z);
-}
-void main() {
-  vec3 c = texture(uScene, vUv).rgb * uInvScale;
-  vec3 b = texture(uBloom, vUv).rgb * uInvScale;
-  c += b * vec3(0.30, 0.20, 0.11) * uBloomK;
-  c = aces(c * 1.05);
-  float l = dot(c, vec3(0.2126, 0.7152, 0.0722));
-  c = max(mix(vec3(l), c, 1.12), 0.0);
-  c = pow(c, vec3(0.93, 1.04, 1.2));
-  vec2 q = vUv - 0.5;
-  q.x *= uRes.x / uRes.y;
-  c *= mix(1.0, smoothstep(1.05, 0.2, length(q)), 0.6);
-  c = pow(c, vec3(1.0 / 2.2));
-  c += (hash(gl_FragCoord.xy + fract(uTime) * 917.0) - 0.5) * 0.03;
-  fragColor = vec4(c * uFade, 1.0);
-}`;
-
-function compile(type, src) {
-  const s = gl.createShader(type);
-  gl.shaderSource(s, src);
-  gl.compileShader(s);
-  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
-  return s;
-}
-function program(fs) {
-  const p = gl.createProgram();
-  gl.attachShader(p, compile(gl.VERTEX_SHADER, VS));
-  gl.attachShader(p, compile(gl.FRAGMENT_SHADER, fs));
-  gl.bindAttribLocation(p, 0, 'aPos');
-  gl.linkProgram(p);
-  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
-  const u = {};
-  const n = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS);
-  for (let i = 0; i < n; i++) {
-    const name = gl.getActiveUniform(p, i).name;
-    u[name] = gl.getUniformLocation(p, name);
-  }
-  return { p, u };
-}
-
-let progScene, progDown, progUp, progComp;
-try {
-  progScene = program(SCENE_FS);
-  progDown = program(DOWN_FS);
-  progUp = program(UP_FS);
-  progComp = program(COMPOSITE_FS);
-} catch (e) {
-  console.error(e);
-  document.getElementById('msg').hidden = false;
-  return;
-}
-
-const vao = gl.createVertexArray();
-gl.bindVertexArray(vao);
-gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
-gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
-gl.enableVertexAttribArray(0);
-gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
-
-// ---------------------------------------------------------------------------
-// Texture 3D de bruit périodique (générée au chargement)
-//   R : bruit de valeur lissé     G : bruit cellulaire inversé, 3 octaves
-// ---------------------------------------------------------------------------
-function makeNoise3D(N) {
-  const size = N * N * N;
-  let seed = 1337;
-  const rnd = () => ((seed = (seed * 1664525 + 1013904223) >>> 0) / 4294967296);
-  const M = N - 1;
-  const idx = (x, y, z) => ((z & M) * N + (y & M)) * N + (x & M);
-
-  // R : valeurs aléatoires flouées
-  let a = new Float32Array(size), b = new Float32Array(size);
-  for (let i = 0; i < size; i++) a[i] = rnd();
-  const K = [1, 4, 6, 4, 1].map(x => x / 16);
-  for (let pass = 0; pass < 2; pass++) {
-    for (let axis = 0; axis < 3; axis++) {
-      for (let z = 0; z < N; z++) for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) {
-        let s = 0;
-        for (let k = -2; k <= 2; k++) {
-          s += K[k + 2] * (axis === 0 ? a[idx(x + k, y, z)] : axis === 1 ? a[idx(x, y + k, z)] : a[idx(x, y, z + k)]);
-        }
-        b[idx(x, y, z)] = s;
-      }
-      const t = a; a = b; b = t;
-    }
-  }
-  let mean = 0;
-  for (let i = 0; i < size; i++) mean += a[i];
-  mean /= size;
-  let varc = 0;
-  for (let i = 0; i < size; i++) varc += (a[i] - mean) ** 2;
-  const sd = Math.sqrt(varc / size);
-
-  // G : Worley
-  const worley = new Float32Array(size);
-  const octaves = [[4, 0.6], [8, 0.27], [16, 0.13]];
-  for (const [C, amp] of octaves) {
-    const pts = new Float32Array(C * C * C * 3);
-    for (let i = 0; i < pts.length; i++) pts[i] = rnd();
-    const cs = N / C;
-    for (let z = 0; z < N; z++) for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) {
-      const fx = (x + 0.5) / cs, fy = (y + 0.5) / cs, fz = (z + 0.5) / cs;
-      const cx = Math.floor(fx), cy = Math.floor(fy), cz = Math.floor(fz);
-      let md = 9;
-      for (let dz = -1; dz <= 1; dz++) for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
-        const ix = cx + dx, iy = cy + dy, iz = cz + dz;
-        const wx = (ix % C + C) % C, wy = (iy % C + C) % C, wz = (iz % C + C) % C;
-        const k = ((wz * C + wy) * C + wx) * 3;
-        const ddx = ix + pts[k] - fx, ddy = iy + pts[k + 1] - fy, ddz = iz + pts[k + 2] - fz;
-        const d = ddx * ddx + ddy * ddy + ddz * ddz;
-        if (d < md) md = d;
-      }
-      worley[(z * N + y) * N + x] += amp * Math.max(0, 1 - Math.sqrt(md));
-    }
-  }
-  let wmin = 1e9, wmax = -1e9;
-  for (let i = 0; i < size; i++) { wmin = Math.min(wmin, worley[i]); wmax = Math.max(wmax, worley[i]); }
-
-  const out = new Uint8Array(size * 2);
-  for (let i = 0; i < size; i++) {
-    const r = 0.5 + (a[i] - mean) / (sd * 5.0);
-    const g = (worley[i] - wmin) / (wmax - wmin);
-    out[i * 2] = Math.max(0, Math.min(255, Math.round(r * 255)));
-    out[i * 2 + 1] = Math.round(g * 255);
-  }
-  return out;
-}
-const NOISE_N = 64;
-const noiseTex = gl.createTexture();
-gl.bindTexture(gl.TEXTURE_3D, noiseTex);
-gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
-gl.texImage3D(gl.TEXTURE_3D, 0, gl.RG8, NOISE_N, NOISE_N, NOISE_N, 0, gl.RG, gl.UNSIGNED_BYTE, makeNoise3D(NOISE_N));
-gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_S, gl.REPEAT);
-gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_T, gl.REPEAT);
-gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_R, gl.REPEAT);
-
-// ---------------------------------------------------------------------------
-// Cibles de rendu
-// ---------------------------------------------------------------------------
-const OUT_SCALE = floatOK ? 1.0 : 0.25;   // en 8 bits, on compresse la dynamique
-function makeTarget(w, h) {
-  const tex = gl.createTexture();
-  gl.bindTexture(gl.TEXTURE_2D, tex);
-  if (floatOK) gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, w, h, 0, gl.RGBA, gl.HALF_FLOAT, null);
-  else gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-  const fb = gl.createFramebuffer();
-  gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
-  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
-  return { tex, fb, w, h };
-}
-function freeTarget(t) { gl.deleteTexture(t.tex); gl.deleteFramebuffer(t.fb); }
-
-let scene = null, bloom = [];
-let cssW = 0, cssH = 0, dpr = 1;
-const MAX_SCALE = 1.0;
-let renderScale = Number.isFinite(forcedQ) ? Math.max(0.2, Math.min(2, forcedQ)) : 0.7;
-let sceneW = 0, sceneH = 0;
-
-function buildTargets() {
-  const w = Math.max(16, Math.round(cssW * renderScale));
-  const h = Math.max(16, Math.round(cssH * renderScale));
-  if (scene && w === sceneW && h === sceneH) return;
-  if (scene) freeTarget(scene);
-  bloom.forEach(freeTarget);
-  bloom = [];
-  sceneW = w; sceneH = h;
-  scene = makeTarget(w, h);
-  let bw = w, bh = h;
-  for (let i = 0; i < 4; i++) {
-    bw = Math.max(2, bw >> 1); bh = Math.max(2, bh >> 1);
-    bloom.push(makeTarget(bw, bh));
-  }
-}
-
-function resize() {
-  dpr = Math.min(window.devicePixelRatio || 1, 2);
-  const w = window.innerWidth, h = window.innerHeight;
-  if (w === cssW && h === cssH && glCanvas.width === Math.round(w * dpr)) return;
-  cssW = w; cssH = h;
-  glCanvas.width = fxCanvas.width = Math.round(w * dpr);
-  glCanvas.height = fxCanvas.height = Math.round(h * dpr);
-  buildTargets();
-}
-
-// ---------------------------------------------------------------------------
-// Caméra
-// ---------------------------------------------------------------------------
-const v3 = {
-  sub: (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]],
-  add: (a, b) => [a[0] + b[0], a[1] + b[1], a[2] + b[2]],
-  mul: (a, s) => [a[0] * s, a[1] * s, a[2] * s],
-  dot: (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2],
-  cross: (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]],
-  norm: a => { const l = Math.hypot(a[0], a[1], a[2]) || 1; return [a[0] / l, a[1] / l, a[2] / l]; }
-};
-
-const pointer = { x: 0, y: 0, sx: 0, sy: 0 };
-window.addEventListener('pointermove', e => {
-  pointer.x = (e.clientX / window.innerWidth) * 2 - 1;
-  pointer.y = (e.clientY / window.innerHeight) * 2 - 1;
-}, { passive: true });
-
-const cam = { pos: [0, 0, 0], fwd: [0, 0, 1], right: [1, 0, 0], up: [0, 1, 0], tanF: 0.5, aspect: 1 };
-
-function updateCamera(t) {
-  pointer.sx += (pointer.x - pointer.sx) * 0.03;
-  pointer.sy += (pointer.y - pointer.sy) * 0.03;
-
-  const aspect = cssW / cssH;
-  const portrait = aspect < 1;
-  const dist = 15.0 - 1.4 * Math.sin(t * 0.045);
-  const az = 0.6 + t * 0.012 + pointer.sx * 0.06;
-  const el = 0.20 + 0.025 * Math.sin(t * 0.06 + 1.0) - pointer.sy * 0.03;
-  const pos = [dist * Math.cos(el) * Math.cos(az), dist * Math.sin(el), dist * Math.cos(el) * Math.sin(az)];
-
-  const tanF = portrait ? Math.min(0.42 / aspect, 1.1) : Math.min(0.62, 0.42 + 0.14 * (aspect - 1));
-  const worldUp = [0, 1, 0];
-  const f0 = v3.norm(v3.mul(pos, -1));
-  const r0 = v3.norm(v3.cross(f0, worldUp));
-  const u0 = v3.cross(r0, f0);
-
-  // place le trou noir en haut à gauche de l'image, comme dans la vidéo
-  const sx = portrait ? -0.62 : -0.36;
-  const sy = portrait ? 0.32 : 0.12;
-  const fwd = v3.norm(v3.sub(v3.sub(f0, v3.mul(r0, sx * aspect * tanF)), v3.mul(u0, sy * tanF)));
-  const right = v3.norm(v3.cross(fwd, worldUp));
-  const up = v3.cross(right, fwd);
-
-  const roll = 0.32 + 0.04 * Math.sin(t * 0.05);
-  const c = Math.cos(roll), s = Math.sin(roll);
-  // source lumineuse lointaine presque alignée derrière le trou noir (anneau d'Einstein) :
-  // elle ne suit pas la souris, et oscille lentement -> l'anneau se brise en arcs puis se referme
-  const az0 = 0.6 + t * 0.012, el0 = 0.20 + 0.025 * Math.sin(t * 0.06 + 1.0);
-  const b0 = v3.mul([Math.cos(el0) * Math.cos(az0), Math.sin(el0), Math.cos(el0) * Math.sin(az0)], -1);
-  const br = v3.norm(v3.cross(b0, worldUp)), bu = v3.cross(br, b0);
-  const src = v3.norm(v3.add(b0, v3.add(v3.mul(br, 0.045 * Math.sin(t * 0.07)), v3.mul(bu, 0.035 * Math.sin(t * 0.045 + 1.3)))));
-  cam.src = src;
-  Object.assign(cam, {
-    pos, fwd, tanF, aspect,
-    right: v3.add(v3.mul(right, c), v3.mul(up, s)),
-    up: v3.sub(v3.mul(up, c), v3.mul(right, s))
-  });
-}
-
-// ---------------------------------------------------------------------------
-// Poussières en orbite, dessinées en traînées lumineuses
-// ---------------------------------------------------------------------------
-const NP = 2600;
-const P = { r: new Float32Array(NP), phi: new Float32Array(NP), y: new Float32Array(NP), b: new Float32Array(NP), tl: new Float32Array(NP) };
-for (let i = 0; i < NP; i++) {
-  const r = 3 + Math.pow(Math.random(), 0.75) * 21;
-  P.r[i] = r;
-  P.phi[i] = Math.random() * Math.PI * 2;
-  const g = (Math.random() + Math.random() + Math.random() - 1.5) / 1.5;
-  P.y[i] = g * diskH(r) * 2.6;
-  P.b[i] = Math.pow(Math.random(), 1.6);
-  P.tl[i] = 0.25 + Math.random() * 0.7;
-}
-
-function project(x, y, z, out) {
-  const dx = x - cam.pos[0], dy = y - cam.pos[1], dz = z - cam.pos[2];
-  const zc = dx * cam.fwd[0] + dy * cam.fwd[1] + dz * cam.fwd[2];
-  out[2] = zc;
-  if (zc <= 0.01) return false;
-  const xc = (dx * cam.right[0] + dy * cam.right[1] + dz * cam.right[2]) / (zc * cam.tanF * cam.aspect);
-  const yc = (dx * cam.up[0] + dy * cam.up[1] + dz * cam.up[2]) / (zc * cam.tanF);
-  out[0] = (xc * 0.5 + 0.5) * fxCanvas.width;
-  out[1] = (0.5 - yc * 0.5) * fxCanvas.height;
-  return true;
-}
-
-const pa = [0, 0, 0], pb = [0, 0, 0], po = [0, 0, 0];
-function drawParticles(t) {
-  const W = fxCanvas.width, Hh = fxCanvas.height;
-  ctx.clearRect(0, 0, W, Hh);
-  ctx.globalCompositeOperation = 'lighter';
-  ctx.lineCap = 'round';
-
-  project(0, 0, 0, po);
-  const originZ = po[2];
-  const shadowPx = (SHADOW_R / originZ) / cam.tanF * 0.5 * Hh;
-  const trail = 0.55;
-  const k = Hh / 1000;
-
-  for (let i = 0; i < NP; i++) {
-    const r = P.r[i];
-    const omega = KROT * Math.pow(r, -1.5);
-    const phi = P.phi[i] - omega * t;
-    const y = P.y[i];
-    if (!project(r * Math.cos(phi), y, r * Math.sin(phi), pa)) continue;
-    const z = pa[2];
-    if (z < 0.6) continue;
-    if (pa[0] < -80 || pa[0] > W + 80 || pa[1] < -80 || pa[1] > Hh + 80) continue;
-    const phi2 = phi + omega * trail * P.tl[i];
-    if (!project(r * Math.cos(phi2), y, r * Math.sin(phi2), pb)) continue;
-    // sur l'ombre (et autour) : seules les poussières proches de la caméra restent visibles
-    let occl = 1;
-    if (z > originZ * 0.35) {
-      const dS = Math.min(Math.hypot(pa[0] - po[0], pa[1] - po[1]), Math.hypot(pb[0] - po[0], pb[1] - po[1])) / shadowPx;
-      occl = Math.min(1, Math.max(0, (dS - 1.0) / 0.25));
-      if (occl <= 0) continue;
-    }
-
-    const near = Math.min(1.6, 5 / z);
-    const heat = Math.min(1, 4 / r);
-    const fade = Math.min(1, (z - 0.6) / 1.2) * Math.max(0, 1 - z / 38);
-    const a = Math.min(1, (0.25 + 0.95 * P.b[i]) * fade * (0.35 + 0.75 * Math.min(1, near))) * occl;
-    if (a < 0.03) continue;
-    const w = Math.max(0.7, 1.6 * near) * k * 1.3;
-    const gc = Math.round(185 + 60 * heat), bc = Math.round(100 + 100 * heat);
-
-    // halo
-    ctx.strokeStyle = `rgba(255,${gc - 40},${bc - 60},${(a * 0.18).toFixed(3)})`;
-    ctx.lineWidth = w * 4;
-    ctx.beginPath(); ctx.moveTo(pb[0], pb[1]); ctx.lineTo(pa[0], pa[1]); ctx.stroke();
-    // cœur
-    ctx.strokeStyle = `rgba(255,${gc},${bc},${a.toFixed(3)})`;
-    ctx.lineWidth = w;
-    ctx.beginPath(); ctx.moveTo(pb[0], pb[1]); ctx.lineTo(pa[0], pa[1]); ctx.stroke();
-  }
-}
-
-// ---------------------------------------------------------------------------
-// Boucle de rendu
-// ---------------------------------------------------------------------------
-function drawPass(target, w, h) {
-  gl.bindFramebuffer(gl.FRAMEBUFFER, target ? target.fb : null);
-  gl.viewport(0, 0, w, h);
-  gl.drawArrays(gl.TRIANGLES, 0, 3);
-}
-
-let frames = 0, accTime = 0, lastNow = 0, lastAdjust = 0;
-const start = performance.now();
-const timeOffset = 20;
-
-function adaptQuality(now, dtMs) {
-  if (Number.isFinite(forcedQ)) return;
-  frames++; accTime += dtMs;
-  if (now - lastAdjust < 1500 || frames < 20) return;
-  const avg = accTime / frames;
-  frames = 0; accTime = 0; lastAdjust = now;
-  if (avg > 24 && renderScale > 0.3) { renderScale = Math.max(0.3, renderScale * 0.82); buildTargets(); }
-  else if (avg < 17.5 && renderScale < MAX_SCALE) { renderScale = Math.min(MAX_SCALE, renderScale * 1.06); buildTargets(); }
-}
-
-function frame(now) {
-  requestAnimationFrame(frame);
-  resize();
-  const dtMs = lastNow ? now - lastNow : 16;
-  lastNow = now;
-  if (document.hidden) return;
-  adaptQuality(now, dtMs);
-
-  const t = (now - start) * 0.001 + timeOffset;
-  updateCamera(t);
-
-  const f0 = (t / PERIOD) % 1, f1 = (t / PERIOD + 0.5) % 1;
-  const w0 = 1 - Math.abs(2 * f0 - 1), w1 = 1 - w0;
-
-  gl.bindVertexArray(vao);
-  gl.disable(gl.BLEND);
-
-  // 1. scène (lancer de rayons courbés)
-  gl.useProgram(progScene.p);
-  gl.activeTexture(gl.TEXTURE0);
-  gl.bindTexture(gl.TEXTURE_3D, noiseTex);
-  const U = progScene.u;
-  gl.uniform1i(U.uNoise, 0);
-  gl.uniform1f(U.uTime, t);
-  gl.uniform1f(U.uCloudAng, (CLOUD_OMEGA * t) % (Math.PI * 2));
-  gl.uniform4f(U.uLayers, (f0 - 0.5) * PERIOD, (f1 - 0.5) * PERIOD, w0, w1);
-  gl.uniform1f(U.uWn, 1 / Math.sqrt(w0 * w0 + w1 * w1));
-  gl.uniform3fv(U.uCamPos, cam.pos);
-  gl.uniform3fv(U.uCamRight, cam.right);
-  gl.uniform3fv(U.uCamUp, cam.up);
-  gl.uniform3fv(U.uCamFwd, cam.fwd);
-  gl.uniform3fv(U.uSrcDir, cam.src);
-  gl.uniform1f(U.uTanF, cam.tanF);
-  gl.uniform1f(U.uAspect, cam.aspect);
-  gl.uniform1f(U.uOutScale, OUT_SCALE);
-  gl.uniform1i(U.uMaxSteps, 380);
-  drawPass(scene, sceneW, sceneH);
-
-  // 2. bloom : descente
-  gl.useProgram(progDown.p);
-  gl.uniform1i(progDown.u.uTex, 0);
-  gl.uniform1f(progDown.u.uInvScale, 1 / OUT_SCALE);
-  let src = scene;
-  for (let i = 0; i < bloom.length; i++) {
-    gl.bindTexture(gl.TEXTURE_2D, src.tex);
-    gl.uniform2f(progDown.u.uTexel, 1 / src.w, 1 / src.h);
-    gl.uniform1f(progDown.u.uPrefilter, i === 0 ? 1 : 0);
-    drawPass(bloom[i], bloom[i].w, bloom[i].h);
-    src = bloom[i];
-  }
-  // 3. bloom : remontée additive
-  gl.useProgram(progUp.p);
-  gl.uniform1i(progUp.u.uTex, 0);
-  gl.enable(gl.BLEND);
-  gl.blendFunc(gl.ONE, gl.ONE);
-  for (let i = bloom.length - 2; i >= 0; i--) {
-    const s = bloom[i + 1];
-    gl.bindTexture(gl.TEXTURE_2D, s.tex);
-    gl.uniform2f(progUp.u.uTexel, 1 / s.w, 1 / s.h);
-    drawPass(bloom[i], bloom[i].w, bloom[i].h);
-  }
-  gl.disable(gl.BLEND);
-
-  // 4. composition finale
-  gl.useProgram(progComp.p);
-  gl.activeTexture(gl.TEXTURE0);
-  gl.bindTexture(gl.TEXTURE_2D, scene.tex);
-  gl.uniform1i(progComp.u.uScene, 0);
-  gl.activeTexture(gl.TEXTURE1);
-  gl.bindTexture(gl.TEXTURE_2D, bloom[0].tex);
-  gl.uniform1i(progComp.u.uBloom, 1);
-  gl.activeTexture(gl.TEXTURE0);
-  gl.uniform1f(progComp.u.uInvScale, 1 / OUT_SCALE);
-  gl.uniform1f(progComp.u.uTime, t);
-  gl.uniform1f(progComp.u.uBloomK, BLOOM);
-  gl.uniform1f(progComp.u.uFade, Math.min(1, (now - start) / 2000));
-  gl.uniform2f(progComp.u.uRes, glCanvas.width, glCanvas.height);
-  drawPass(null, glCanvas.width, glCanvas.height);
-
-  // 5. poussières
-  fxCanvas.style.opacity = Math.min(1, (now - start) / 2500);
-  drawParticles(t);
-}
-
-window.addEventListener('dblclick', () => {
-  if (!document.fullscreenElement) document.documentElement.requestFullscreen?.().catch(() => {});
-  else document.exitFullscreen?.();
-});
-
-resize();
-requestAnimationFrame(frame);
-})();
-</script>
+<main>
+  <header>
+    <h1>WebGL Experiments</h1>
+    <p>Real-time renderings in the browser, computed by the graphics card.</p>
+  </header>
+
+  <section aria-labelledby="black-hole">
+    <h2 id="black-hole">Black hole</h2>
+    <ul class="grid">
+      <li>
+        <a class="card" href="black-hole/opus55/">
+          <div class="thumb"><img src="black-hole/opus55/thumbnail.jpg" alt="Close-up of a black hole's accretion disk" width="800" height="500"></div>
+          <div class="body">
+            <span class="version">opus55</span>
+            <h3>Main version</h3>
+            <p>An accretion disk warped by gravitational lensing, wrapped in volumetric smoke, with orbiting dust, a photon ring, an Einstein ring and bloom.</p>
+            <span class="open">Open →</span>
+          </div>
+        </a>
+      </li>
+      <li>
+        <a class="card" href="black-hole/qwen4/">
+          <div class="thumb"><img src="black-hole/qwen4/thumbnail.jpg" alt="First version of the black hole, seen head-on" width="800" height="500"></div>
+          <div class="body">
+            <span class="version">qwen4</span>
+            <h3>First version</h3>
+            <p>The first, simpler attempt: head-on view, photon ring, accretion disk and Doppler beaming.</p>
+            <span class="open">Open →</span>
+          </div>
+        </a>
+      </li>
+    </ul>
+  </section>
+
+  <section aria-labelledby="earth">
+    <h2 id="earth">Earth</h2>
+    <ul class="grid">
+      <li>
+        <a class="card" href="earth/opus55/">
+          <div class="thumb"><img src="earth/opus55/thumbnail.jpg" alt="The Earth seen from low orbit, with clouds and atmosphere" width="800" height="500"></div>
+          <div class="body">
+            <span class="version">opus55</span>
+            <h3>Earth from low orbit</h3>
+            <p>Slowly rotating. NASA satellite imagery, atmospheric scattering, cloud shadows and sun glint on the ocean.</p>
+            <span class="open">Open →</span>
+          </div>
+        </a>
+      </li>
+    </ul>
+  </section>
+
+  <footer>
+    Source code on <a href="https://github.com/sebsebseb1982/space">GitHub</a>.
+  </footer>
+</main>
 </body>
 </html>

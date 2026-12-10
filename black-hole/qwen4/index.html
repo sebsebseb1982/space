@@ -1,0 +1,405 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<title>Black hole</title>
+<style>
+  html, body {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #000;
+  }
+  canvas {
+    display: block;
+    width: 100vw;
+    height: 100vh;
+  }
+  #hint {
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: max(18px, env(safe-area-inset-bottom));
+    text-align: center;
+    font: 300 12px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif;
+    letter-spacing: 0.35em;
+    text-transform: uppercase;
+    color: rgba(255, 214, 170, 0.55);
+    text-shadow: 0 0 12px rgba(255, 150, 60, 0.35);
+    pointer-events: none;
+    opacity: 0;
+    animation: hintFade 9s ease-in-out 1.5s forwards;
+  }
+  @keyframes hintFade {
+    0%   { opacity: 0; }
+    12%  { opacity: 1; }
+    70%  { opacity: 1; }
+    100% { opacity: 0; }
+  }
+  #fallback {
+    position: fixed;
+    inset: 0;
+    display: none;
+    place-items: center;
+    color: #d8a06a;
+    font: 400 15px system-ui, sans-serif;
+    text-align: center;
+    padding: 24px;
+  }
+</style>
+</head>
+<body>
+<canvas id="scene"></canvas>
+<div id="hint">Black hole &middot; real-time WebGL rendering</div>
+<div id="fallback">Your browser does not support WebGL.<br>Try a recent browser (Chrome, Firefox, Edge, Safari).</div>
+
+<script id="vs" type="x-shader/x-vertex">
+attribute vec2 aPos;
+void main() {
+  gl_Position = vec4(aPos, 0.0, 1.0);
+}
+</script>
+
+<script id="fs" type="x-shader/x-fragment">
+precision highp float;
+
+uniform vec2  uRes;
+uniform float uTime;
+
+// ---------------------------------------------------------------- hashes & noise
+
+float hash12(vec2 p) {
+  vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+  p3 += dot(p3, p3.yzx + 33.33);
+  return fract((p3.x + p3.y) * p3.z);
+}
+
+float hash13(vec3 p) {
+  p = fract(p * 0.1031);
+  p += dot(p, p.zyx + 31.32);
+  return fract((p.x + p.y) * p.z);
+}
+
+float noise2(vec2 p) {
+  vec2 i = floor(p);
+  vec2 f = fract(p);
+  f = f * f * (3.0 - 2.0 * f);
+  float a = hash12(i);
+  float b = hash12(i + vec2(1.0, 0.0));
+  float c = hash12(i + vec2(0.0, 1.0));
+  float d = hash12(i + vec2(1.0, 1.0));
+  return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+
+float fbm(vec2 p) {
+  float v = 0.0;
+  float a = 0.5;
+  mat2 rot = mat2(0.8, 0.6, -0.6, 0.8);
+  for (int i = 0; i < 4; i++) {
+    v += a * noise2(p);
+    p = rot * p * 2.03 + 11.5;
+    a *= 0.5;
+  }
+  return v;
+}
+
+// ---------------------------------------------------------------- accretion disk
+
+vec4 diskSample(vec3 p, float rad, vec3 cam) {
+  float ang = atan(p.z, p.x);
+
+  // differential rotation (Keplerian law) + spiral arm
+  float om = 2.2 * pow(rad, -1.5);
+  float a  = ang + uTime * om + 2.0 * log(rad);
+
+  vec2 q = vec2(cos(a), sin(a)) * rad;
+  float n1 = fbm(q * 0.55);
+  float n2 = fbm(q * 2.30 + 13.7);
+
+  float dens = (0.30 + 0.70 * n1) * (0.40 + 0.60 * n2);
+
+  // disk edges
+  float edge = smoothstep(2.6, 3.2, rad) * smoothstep(7.5, 5.8, rad);
+  dens *= edge;
+  if (dens <= 0.001) return vec4(0.0);
+
+  // temperature: hot white inside -> red-orange outside
+  float t = smoothstep(2.6, 7.5, rad);
+  vec3 cInner = vec3(1.00, 0.95, 0.85);
+  vec3 cMid   = vec3(1.00, 0.60, 0.26);
+  vec3 cOuter = vec3(0.72, 0.26, 0.08);
+  vec3 c = (t < 0.5) ? mix(cInner, cMid, t * 2.0) : mix(cMid, cOuter, (t - 0.5) * 2.0);
+
+  // Doppler effect: the side moving towards the observer is brighter
+  vec3 vdir  = normalize(vec3(sin(ang), 0.0, -cos(ang)));
+  vec3 toCam = normalize(cam - p);
+  float dop  = clamp(1.0 + 0.75 * dot(vdir, toCam), 0.25, 2.4);
+  c *= pow(dop, 2.2);
+
+  return vec4(c * dens * 1.55, clamp(dens * 0.85, 0.0, 1.0) * edge);
+}
+
+// ---------------------------------------------------------------- star field
+
+vec3 stars(vec3 d) {
+  vec3 col = vec3(0.0);
+
+  // layer 1: sparse, bright stars
+  vec3 p1 = d * 55.0;
+  vec3 id1 = floor(p1);
+  vec3 f1 = fract(p1) - 0.5;
+  float h1 = hash13(id1);
+  if (h1 > 0.90) {
+    vec3 off = (vec3(hash13(id1 + 1.3), hash13(id1 + 2.7), hash13(id1 + 5.1)) - 0.5) * 0.55;
+    float s = smoothstep(0.30, 0.0, length(f1 - off));
+    float tw = 0.7 + 0.3 * sin(uTime * (1.0 + h1 * 4.0) + h1 * 91.0);
+    vec3 tint = mix(vec3(1.0, 0.86, 0.72), vec3(0.78, 0.85, 1.0), hash13(id1 + 7.7));
+    col += s * tw * tint * (0.35 + 0.65 * fract(h1 * 57.3));
+  }
+
+  // layer 2: star dust
+  vec3 p2 = d * 150.0;
+  vec3 id2 = floor(p2);
+  vec3 f2 = fract(p2) - 0.5;
+  float h2 = hash13(id2);
+  if (h2 > 0.82) {
+    float s = smoothstep(0.22, 0.0, length(f2));
+    col += s * vec3(0.9, 0.8, 0.7) * 0.16 * (0.6 + 0.4 * sin(uTime * 2.0 + h2 * 70.0));
+  }
+
+  return col;
+}
+
+vec3 nebula(vec3 d) {
+  float n = fbm(vec2(atan(d.z, d.x) * 1.6, d.y * 3.5) + 3.7);
+  n = pow(max(n, 0.0), 2.2);
+  return mix(vec3(0.30, 0.13, 0.05), vec3(0.55, 0.32, 0.13), n) * n * 0.16;
+}
+
+// ---------------------------------------------------------------- tonemap
+
+vec3 aces(vec3 x) {
+  return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
+}
+
+// ---------------------------------------------------------------- main
+
+void main() {
+  vec2 uv = (2.0 * gl_FragCoord.xy - uRes) / uRes.y;
+
+  // camera: very slow orbit + slight drift
+  float ta = uTime * 0.018;
+  vec3 cam = vec3(sin(ta) * 11.5, 1.45 + 0.22 * sin(uTime * 0.07), -cos(ta) * 11.5);
+  vec3 fwd   = normalize(-cam);
+  vec3 right = normalize(cross(fwd, vec3(0.0, 1.0, 0.0)));
+  vec3 up    = cross(right, fwd);
+  vec3 dir   = normalize(fwd + right * uv.x * 0.70 + up * uv.y * 0.70);
+
+  // ---------------------------------------------------------------- ray integration
+  vec3 pos = cam;
+  vec3 col = vec3(0.0);
+  float trans = 1.0;
+  float minR = 1e9;
+  bool escaped = false;
+  vec3 escDir = dir;
+
+  for (int i = 0; i < 160; i++) {
+    float r = length(pos);
+    minR = min(minR, r);
+
+    float dt = 0.06 * r + 0.03;
+
+    // pseudo-geodesic gravitational bending
+    vec3 bend = (-pos / max(r, 1e-4)) * (1.5 / max(r * r, 1e-4)) * dt * 0.6;
+    dir = normalize(dir + bend);
+
+    vec3 prev = pos;
+    pos += dir * dt;
+
+    // crossing the disk plane
+    if (prev.y * pos.y < 0.0) {
+      float f = prev.y / (prev.y - pos.y);
+      vec3 p = mix(prev, pos, f);
+      float rad = length(p.xz);
+      if (rad > 2.6 && rad < 7.5) {
+        vec4 ds = diskSample(p, rad, cam);
+        float alpha = ds.a * 0.75;
+        col += trans * ds.rgb * alpha;
+        trans *= 1.0 - alpha;
+        if (trans < 0.03) break;
+      }
+      // rad < 2.6: empty inner region, the ray carries on
+    }
+
+    float r2 = length(pos);
+    if (r2 < 1.05) break;                       // captured by the horizon
+    if (r2 > 13.5 && dot(pos, dir) > 0.0) {     // escaping to space
+      escaped = true;
+      escDir = dir;
+      break;
+    }
+  }
+
+  // ---------------------------------------------------------------- background + photon ring
+  if (escaped) {
+    col += trans * (stars(escDir) + nebula(escDir));
+  }
+
+  float rr = minR - 1.55;
+  if (escaped) {
+    float ring = exp(-rr * rr * 26.0) * 1.15;          // thin ring
+    float halo = exp(-rr * rr * 1.3) * 0.16;           // wide halo
+    col += ring * vec3(1.0, 0.82, 0.58) + halo * vec3(1.0, 0.52, 0.22);
+  }
+
+  // warm ambient haze (like the source video), faint so it doesn't wash out the shadow
+  float aspect = uRes.x / uRes.y;
+  vec2 suv = uv / vec2(max(aspect, 1.0), 1.0);
+  float sd = length(suv);
+  col += exp(-sd * sd * 1.5) * vec3(0.30, 0.15, 0.05) * 0.035;
+  col += exp(-sd * sd * 7.0) * vec3(0.48, 0.26, 0.11) * 0.020;
+
+  // ---------------------------------------------------------------- post-processing
+  col *= 1.35;
+  col = aces(col);
+  col = pow(col, vec3(1.0 / 2.2));
+  float vv = length(uv / vec2(max(aspect, 1.0), 1.0));
+  col *= 1.0 - 0.28 * smoothstep(0.55, 1.45, vv);                  // vignette
+  float g = hash12(gl_FragCoord.xy + fract(uTime) * 101.0);
+  col += (g - 0.5) * 0.028;                                         // grain
+
+  gl_FragColor = vec4(col, 1.0);
+}
+</script>
+
+<script>
+(function () {
+  var canvas = document.getElementById('scene');
+  var gl = canvas.getContext('webgl', {
+    antialias: false,
+    depth: false,
+    stencil: false,
+    alpha: false,
+    powerPreference: 'high-performance'
+  });
+
+  if (!gl) {
+    document.getElementById('fallback').style.display = 'grid';
+    return;
+  }
+
+  function compile(type, src) {
+    var s = gl.createShader(type);
+    gl.shaderSource(s, src);
+    gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
+      throw new Error(gl.getShaderInfoLog(s));
+    }
+    return s;
+  }
+
+  var prog, uRes, uTime;
+
+  function initProgram() {
+    var vs = compile(gl.VERTEX_SHADER, document.getElementById('vs').textContent);
+    var fs = compile(gl.FRAGMENT_SHADER, document.getElementById('fs').textContent);
+    prog = gl.createProgram();
+    gl.attachShader(prog, vs);
+    gl.attachShader(prog, fs);
+    gl.linkProgram(prog);
+    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+      throw new Error(gl.getProgramInfoLog(prog));
+    }
+    gl.useProgram(prog);
+
+    var buf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+    var loc = gl.getAttribLocation(prog, 'aPos');
+    gl.enableVertexAttribArray(loc);
+    gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+
+    uRes = gl.getUniformLocation(prog, 'uRes');
+    uTime = gl.getUniformLocation(prog, 'uTime');
+  }
+
+  initProgram();
+
+  // ---------------------------------------------------------------- adaptive rendering
+
+  var dprCap = Math.min(window.devicePixelRatio || 1, 1.75);
+  var scale = dprCap;          // render resolution (lowered if too slow)
+  var frames = 0, acc = 0;
+
+  function resize() {
+    var w = Math.max(1, Math.round(window.innerWidth * scale));
+    var h = Math.max(1, Math.round(window.innerHeight * scale));
+    if (canvas.width !== w || canvas.height !== h) {
+      canvas.width = w;
+      canvas.height = h;
+      gl.viewport(0, 0, w, h);
+    }
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  var last = performance.now();
+  var tAcc = 0;
+  var running = true;
+
+  function frame(now) {
+    if (!running) return;
+    var dt = now - last;
+    last = now;
+    if (dt < 500) tAcc += dt / 1000;   // ignore jumps after switching tabs
+
+    resize();
+    gl.uniform2f(uRes, canvas.width, canvas.height);
+    gl.uniform1f(uTime, tAcc);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+    // lower the quality if the GPU can't keep up
+    frames++;
+    acc += dt;
+    if (frames >= 80) {
+      var avg = acc / frames;
+      if (avg > 26 && scale > 0.55) {
+        scale = Math.max(0.55, scale * 0.8);
+        resize();
+      }
+      frames = 0;
+      acc = 0;
+    }
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+
+  document.addEventListener('visibilitychange', function () {
+    if (document.hidden) {
+      running = false;
+    } else if (!running) {
+      running = true;
+      last = performance.now();
+      requestAnimationFrame(frame);
+    }
+  });
+
+  canvas.addEventListener('webglcontextlost', function (e) {
+    e.preventDefault();
+    running = false;
+  });
+  canvas.addEventListener('webglcontextrestored', function () {
+    initProgram();
+    resize();
+    running = true;
+    last = performance.now();
+    requestAnimationFrame(frame);
+  });
+})();
+</script>
+</body>
+</html>
