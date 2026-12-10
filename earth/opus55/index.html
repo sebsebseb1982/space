@@ -40,12 +40,15 @@
 //   ?q=0.5       force the render resolution (adaptive otherwise)
 //   ?tex=4k      lighter textures
 //   ?t=120       start 120 s further into the rotation
+//   ?grain=0     no photographic grain (?grain=2: twice as strong)
 // ---------------------------------------------------------------------------
 const params = new URLSearchParams(location.search);
 const forcedQ = parseFloat(params.get('q'));
 const speedParam = params.get('speed') ?? params.get('vitesse');   // 'vitesse': former French name
 const SPEED = speedParam !== null ? parseFloat(speedParam) || 0 : 1;
 const T_OFFSET = parseFloat(params.get('t')) || 0;   // time offset (s)
+const grainParam = parseFloat(params.get('grain'));
+const GRAIN = Number.isFinite(grainParam) ? Math.max(0, grainParam) : 1;
 const ROT_PERIOD = 1800;          // seconds per full turn at speed 1
 const CAM_DIST = 1.12;           // camera distance from Earth's center (radius = 1): low orbit
 const EXPOSURE = 0.46;           // dark image, like the reference photo
@@ -504,6 +507,34 @@ void main() {
   fragColor = vec4(col * uFade, 1.0);
 }`;
 
+// Final pass, at screen resolution: upscale the scene + photographic grain (sensor noise)
+const POST_FS = `#version 300 es
+precision highp float;
+in vec2 vUv;
+out vec4 fragColor;
+uniform sampler2D uScene;
+uniform float uGrain, uSeed, uPx;
+${NOISE_GLSL}
+// value noise on cells slightly larger than a pixel: grain has a size, it isn't pixel dust
+float vgrain(vec2 p, float s) {
+  vec2 i = floor(p), f = fract(p);
+  f = f * f * (3.0 - 2.0 * f);
+  return mix(mix(hash13(vec3(i, s)), hash13(vec3(i + vec2(1, 0), s)), f.x),
+             mix(hash13(vec3(i + vec2(0, 1), s)), hash13(vec3(i + vec2(1, 1), s)), f.x), f.y);
+}
+void main() {
+  vec3 col = texture(uScene, vUv).rgb;
+  vec2 p = gl_FragCoord.xy / (1.25 * uPx);
+  // luminance grain (fine + slightly coarser) with a little chroma noise
+  float nL = (vgrain(p, uSeed) - 0.5) * 1.6 + (hash13(vec3(gl_FragCoord.xy, uSeed + 5.3)) - 0.5) * 0.7;
+  vec3 nC = vec3(vgrain(p * 0.8, uSeed + 11.1), vgrain(p * 0.8, uSeed + 23.7), vgrain(p * 0.8, uSeed + 37.9)) - 0.5;
+  vec3 n = vec3(nL) + nC * 0.45;
+  // like a sensor: strongest in the mid-tones and shadows, weak in deep black and highlights
+  float l = dot(col, vec3(0.2126, 0.7152, 0.0722));
+  float amp = uGrain * (0.010 + 0.13 * l * (1.0 - l) + 0.02 * smoothstep(0.0, 0.08, l) * (1.0 - l));
+  fragColor = vec4(max(col + n * amp, 0.0), 1.0);
+}`;
+
 function compile(type, src) {
   const s = gl.createShader(type);
   gl.shaderSource(s, src);
@@ -527,10 +558,11 @@ function program(fs) {
   return { p, u };
 }
 
-let progScene, progDetail;
+let progScene, progDetail, progPost;
 try {
   progDetail = program(DETAIL_FS);
   progScene = program(SCENE_FS);
+  progPost = program(POST_FS);
 } catch (e) {
   console.error(e);
   document.getElementById('msg').hidden = false;
@@ -640,6 +672,10 @@ function buildTarget() {
   const tex = gl.createTexture();
   gl.bindTexture(gl.TEXTURE_2D, tex);
   gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, w, h);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
   const fb = gl.createFramebuffer();
   gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
   gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
@@ -756,7 +792,7 @@ function earthRotation(t) {
 // ---------------------------------------------------------------------------
 // Render loop
 // ---------------------------------------------------------------------------
-let frames = 0, accTime = 0, lastNow = 0, lastAdjust = 0;
+let frames = 0, accTime = 0, lastNow = 0, lastAdjust = 0, frameCount = 0;
 const start = performance.now();
 
 function adaptQuality(now, dtMs) {
@@ -819,10 +855,17 @@ function frame(now) {
   gl.viewport(0, 0, sceneW, sceneH);
   gl.drawArrays(gl.TRIANGLES, 0, 3);
 
-  // upscale to screen size
-  gl.bindFramebuffer(gl.READ_FRAMEBUFFER, target.fb);
-  gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
-  gl.blitFramebuffer(0, 0, sceneW, sceneH, 0, 0, canvas.width, canvas.height, gl.COLOR_BUFFER_BIT, gl.LINEAR);
+  // upscale to screen size + grain (at screen resolution, so it stays sharp)
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  gl.viewport(0, 0, canvas.width, canvas.height);
+  gl.useProgram(progPost.p);
+  gl.activeTexture(gl.TEXTURE0);
+  gl.bindTexture(gl.TEXTURE_2D, target.tex);
+  gl.uniform1i(progPost.u.uScene, 0);
+  gl.uniform1f(progPost.u.uGrain, GRAIN);
+  gl.uniform1f(progPost.u.uSeed, (frameCount++ % 4096) * 1.618);   // new grain every frame
+  gl.uniform1f(progPost.u.uPx, canvas.width / Math.max(cssW, 1));
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
 }
 
 window.addEventListener('dblclick', () => {
