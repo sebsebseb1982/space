@@ -47,6 +47,8 @@ const ctx = fxCanvas.getContext('2d');
 const params = new URLSearchParams(location.search);
 const forcedQ = parseFloat(params.get('q'));
 const BLOOM = params.has('bloom') ? parseFloat(params.get('bloom')) : 1;
+const grainParam = parseFloat(params.get('grain'));
+const GRAIN = Number.isFinite(grainParam) ? Math.max(0, grainParam) : 1;   // ?grain=0: none
 const floatOK = !!gl.getExtension('EXT_color_buffer_float');
 
 // ---------------------------------------------------------------------------
@@ -326,14 +328,22 @@ in vec2 vUv;
 out vec4 fragColor;
 uniform sampler2D uScene, uBloom;
 uniform float uInvScale, uTime, uFade, uBloomK;
+uniform float uGrain, uSeed, uPx;
 uniform vec2 uRes;
 vec3 aces(vec3 x) {
   return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
 }
-float hash(vec2 p) {
-  vec3 p3 = fract(vec3(p.xyx) * 0.1031);
-  p3 += dot(p3, p3.yzx + 33.33);
-  return fract((p3.x + p3.y) * p3.z);
+float hash13(vec3 p) {
+  p = fract(p * 0.1031);
+  p += dot(p, p.zyx + 31.32);
+  return fract((p.x + p.y) * p.z);
+}
+// value noise on cells slightly larger than a pixel: grain has a size, it isn't pixel dust
+float vgrain(vec2 p, float s) {
+  vec2 i = floor(p), f = fract(p);
+  f = f * f * (3.0 - 2.0 * f);
+  return mix(mix(hash13(vec3(i, s)), hash13(vec3(i + vec2(1, 0), s)), f.x),
+             mix(hash13(vec3(i + vec2(0, 1), s)), hash13(vec3(i + vec2(1, 1), s)), f.x), f.y);
 }
 void main() {
   vec3 c = texture(uScene, vUv).rgb * uInvScale;
@@ -347,8 +357,18 @@ void main() {
   q.x *= uRes.x / uRes.y;
   c *= mix(1.0, smoothstep(1.05, 0.2, length(q)), 0.6);
   c = pow(c, vec3(1.0 / 2.2));
-  c += (hash(gl_FragCoord.xy + fract(uTime) * 917.0) - 0.5) * 0.03;
-  fragColor = vec4(c * uFade, 1.0);
+  // photographic grain (sensor noise), as on the Earth: luminance grain (fine + slightly
+  // coarser) with a little chroma noise
+  vec2 p = gl_FragCoord.xy / (1.25 * uPx);
+  float nL = (vgrain(p, uSeed) - 0.5) * 1.6 + (hash13(vec3(gl_FragCoord.xy, uSeed + 5.3)) - 0.5) * 0.7;
+  vec3 nC = vec3(vgrain(p * 0.8, uSeed + 11.1), vgrain(p * 0.8, uSeed + 23.7), vgrain(p * 0.8, uSeed + 37.9)) - 0.5;
+  vec3 n = vec3(nL) + nC * 0.45;
+  // like a sensor: strongest in the mid-tones and shadows, weak in deep black and highlights
+  float lg = dot(c, vec3(0.2126, 0.7152, 0.0722));
+  float amp = uGrain * (0.010 + 0.13 * lg * (1.0 - lg) + 0.02 * smoothstep(0.0, 0.08, lg) * (1.0 - lg));
+  // (+ a fine dither, so that the dark gradients don't band in 8 bits)
+  c += n * amp + (hash13(vec3(gl_FragCoord.xy, fract(uTime) * 917.0)) - 0.5) / 255.0;
+  fragColor = vec4(max(c, 0.0) * uFade, 1.0);
 }`;
 
 function compile(type, src) {
@@ -671,7 +691,7 @@ function drawPass(target, w, h) {
   gl.drawArrays(gl.TRIANGLES, 0, 3);
 }
 
-let frames = 0, accTime = 0, lastNow = 0, lastAdjust = 0;
+let frames = 0, accTime = 0, lastNow = 0, lastAdjust = 0, frameCount = 0;
 const start = performance.now();
 const timeOffset = 20;
 
@@ -760,6 +780,9 @@ function frame(now) {
   gl.uniform1f(progComp.u.uInvScale, 1 / OUT_SCALE);
   gl.uniform1f(progComp.u.uTime, t);
   gl.uniform1f(progComp.u.uBloomK, BLOOM);
+  gl.uniform1f(progComp.u.uGrain, GRAIN);
+  gl.uniform1f(progComp.u.uSeed, (frameCount++ % 4096) * 1.618);   // new grain every frame
+  gl.uniform1f(progComp.u.uPx, dpr);
   gl.uniform1f(progComp.u.uFade, Math.min(1, (now - start) / 2000));
   gl.uniform2f(progComp.u.uRes, glCanvas.width, glCanvas.height);
   drawPass(null, glCanvas.width, glCanvas.height);

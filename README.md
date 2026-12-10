@@ -12,6 +12,8 @@ standalone page (`index.html`) with its home-page thumbnail (`thumbnail.jpg`, 80
 | [`black-hole/qwen4/`](black-hole/qwen4/) | Black hole, first and simpler version |
 | [`earth/opus55/`](earth/opus55/) | The Earth seen from low orbit |
 | `earth/reference.png` | Reference photo for the Earth's framing and lighting |
+| [`moon/opus55/`](moon/opus55/) | The Moon, with a live phase control |
+| `moon/reference.png` | Reference photo of the full Moon (contrast, framing) |
 | [`jupiter/opus55/`](jupiter/opus55/) | Jupiter, with its atmosphere simulated in real time |
 | `jupiter/reference.png` | Reference photo for Jupiter's colors and lighting (Voyager 1, NASA) |
 | [`saturn/opus55/`](saturn/opus55/) | Saturn, its rings and moons |
@@ -36,12 +38,13 @@ A black hole and its accretion disk rendered in real time with WebGL2, inspired 
   arcs), plus a distant source behind the black hole whose image forms an Einstein ring that
   breaks into arcs and closes again.
 - **Effects**: photon ring, bloom (dual Kawase filter), orbiting dust drawn as glowing streaks,
-  ACES tone mapping, vignette, film grain.
+  ACES tone mapping, vignette, photographic grain (the same as on the other opus55 pages).
 - **Interaction**: the camera follows the mouse slightly; double-click toggles full screen.
 - **Performance**: adaptive resolution, rendering paused while the tab is hidden.
 - **URL parameters**:
   - `?q=0.7`: force the render resolution;
-  - `?bloom=0.5`: bloom strength (1 by default).
+  - `?bloom=0.5`: bloom strength (1 by default);
+  - `?grain=0`: no grain (`?grain=2`: twice as strong).
 
 ### First version (`black-hole/qwen4/`)
 
@@ -85,6 +88,45 @@ The Earth seen from orbit, slowly rotating (one turn every 30 minutes), rendered
 
 The images do not load when the file is opened directly (`file://`): it has to be served by a
 web server (GitHub Pages, or `python -m http.server` locally, see below).
+
+## Moon (`moon/opus55/`)
+
+The Moon as seen from the Earth, rendered in real time with WebGL2, with a control to change
+its phase live.
+
+- **Real maps** (`moon/opus55/textures/` folder, ~17 MB): the LRO Wide Angle Camera color
+  mosaic (8K on desktop, 4K on small screens or limited GPUs) and the LOLA laser altimeter
+  elevation map (4096 × 2048, or 2048 × 1024), from NASA's CGI Moon Kit. The elevation is stored
+  as a 16-bit PNG (2 m steps) and decoded by the page itself: browsers would reduce it to 8 bits,
+  which would turn the gentle slopes of the maria into terraces.
+- **Phase**: the Moon always shows the Earth the same face; the phase is the direction of the Sun
+  around it. Waxing, the lit side is on the right, as seen from the northern hemisphere.
+- **Light**: the regolith's photometry (McEwen's lunar-Lambert law and the opposition surge), so
+  the full Moon is as bright at the limb as at the center and the relief vanishes, while the
+  quarters show it. Crater shadows are cast along the terminator by marching over the elevation
+  map, with penumbrae from the Sun's disk; peaks catch the light beyond the terminator.
+- **Earthshine**: sunlight reflected by the Earth lights the night side, bluish, strongest
+  around new moon (when the Earth, seen from the Moon, is full).
+- **Exposure**: like a camera, it partly compensates for the dimming of the Moon away from full.
+- **Phase control**: a slider (the age of the Moon, in days since new moon), the eight principal
+  phases as icons, a play button (one lunation every 30 s) and **Now**, which shows the phase of
+  the moment (from the mean lunation, within half a day). Keyboard: ← / → one day
+  (Shift: 0.1 day), space to play or pause, **H** to hide or show the control (the choice is
+  remembered). The panel fades out when the mouse rests.
+- **Interaction**: drag to turn around the Moon (including its far side), scroll or pinch to
+  zoom, double-click for full screen; a button brings back the view from the Earth.
+- **URL parameters**:
+  - `?phase=7.4`: start at this age, in days (the current phase otherwise);
+  - `?speed=2`: play the cycle twice as fast;
+  - `?earthshine=2`: twice as much earthshine (`0`: none);
+  - `?relief=2`: exaggerate the relief;
+  - `?ui=0`: start with the phase control hidden (`?ui=1`: shown);
+  - `?q=0.7`, `?tex=4k`, `?grain=0`: as for the Earth.
+- **Credits**: NASA's Scientific Visualization Studio
+  ([CGI Moon Kit](https://svs.gsfc.nasa.gov/4720)), LRO / LROC (NASA / GSFC / Arizona State
+  University) and LOLA (NASA / GSFC); public domain. The credits are also shown on the page.
+
+As for the Earth, the page has to be served by a web server (not opened as a `file://`).
 
 ## Jupiter (`jupiter/opus55/`)
 
@@ -178,6 +220,7 @@ textures, a single file. Framing and lighting follow the Voyager 2 photo (`satur
    https://sebsebseb1982.github.io/space/black-hole/opus55/
    https://sebsebseb1982.github.io/space/black-hole/qwen4/
    https://sebsebseb1982.github.io/space/earth/opus55/
+   https://sebsebseb1982.github.io/space/moon/opus55/
    https://sebsebseb1982.github.io/space/jupiter/opus55/
    https://sebsebseb1982.github.io/space/saturn/opus55/
    ```
@@ -186,7 +229,7 @@ The `.nojekyll` file disables Jekyll processing, so the files are served as is.
 
 ## Local development
 
-Serve the folder (required for the Earth page, which loads images):
+Serve the folder (required for the Earth and Moon pages, which load images):
 
 ```bash
 python -m http.server 8000

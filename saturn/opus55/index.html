@@ -863,8 +863,9 @@ void main() {
   float nL = (vgrain(p, uSeed) - 0.5) * 1.6 + (hash13(vec3(gl_FragCoord.xy, uSeed + 5.3)) - 0.5) * 0.7;
   vec3 nC = vec3(vgrain(p * 0.8, uSeed + 11.1), vgrain(p * 0.8, uSeed + 23.7), vgrain(p * 0.8, uSeed + 37.9)) - 0.5;
   vec3 n = vec3(nL) + nC * 0.45;
+  // like a sensor: strongest in the mid-tones and shadows, weak in deep black and highlights
   float l = dot(col, vec3(0.2126, 0.7152, 0.0722));
-  float amp = uGrain * (0.006 + 0.09 * l * (1.0 - l));
+  float amp = uGrain * (0.010 + 0.13 * l * (1.0 - l) + 0.02 * smoothstep(0.0, 0.08, l) * (1.0 - l));
   fragColor = vec4(max(col + n * amp, 0.0), 1.0);
 }`;
 

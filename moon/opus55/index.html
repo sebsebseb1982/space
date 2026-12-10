@@ -1,0 +1,982 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Moon</title>
+<meta name="description" content="The Moon in real time with WebGL2: NASA imagery and relief, crater shadows along the terminator, earthshine, and a slider to change its phase.">
+<meta name="theme-color" content="#000000">
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  canvas { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; cursor: grab; }
+  canvas.drag { cursor: grabbing; }
+  #msg {
+    position: fixed; inset: 0; display: grid; place-items: center; padding: 2rem;
+    color: #d8d4cc; font: 16px/1.5 system-ui, sans-serif; text-align: center;
+  }
+  #msg[hidden], #loading[hidden], #earthView[hidden] { display: none; }
+  #loading {
+    position: fixed; left: 0; right: 0; top: 45%; text-align: center;
+    color: rgba(230, 226, 218, 0.5); font: 14px/1.4 system-ui, sans-serif; letter-spacing: 0.05em;
+  }
+  #corner {
+    position: fixed; right: 0.6rem; top: max(0.4rem, env(safe-area-inset-top)); text-align: right;
+    color: rgba(255, 255, 255, 0.28); font: 10px/1.5 system-ui, sans-serif; pointer-events: none;
+  }
+
+  /* --- phase panel --- */
+  #panel {
+    --w: min(560px, calc(100vw - 1.5rem));
+    position: fixed; left: 50%; bottom: max(1rem, env(safe-area-inset-bottom));
+    width: var(--w); transform: translateX(-50%);
+    padding: 12px 16px 12px; box-sizing: border-box;
+    background: rgba(14, 14, 16, 0.62);
+    -webkit-backdrop-filter: blur(12px); backdrop-filter: blur(12px);
+    border: 1px solid rgba(255, 255, 255, 0.08); border-radius: 14px;
+    color: #e6e3dc; font: 13px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    user-select: none; -webkit-user-select: none;
+    transition: opacity 0.6s ease, transform 0.35s ease;
+  }
+  #panel.idle { opacity: 0.18; }
+  /* hidden panel: visibility wins over the hover / focus opacity rules */
+  #panel.off {
+    visibility: hidden; opacity: 0; transform: translate(-50%, 16px);
+    transition: opacity 0.3s ease, transform 0.3s ease, visibility 0s linear 0.3s;
+  }
+  #hide {
+    position: absolute; top: 6px; right: 6px; width: 26px; height: 26px; min-width: 0; padding: 0;
+    background: none; border: 0; color: #8d8a83;
+  }
+  #hide:hover { color: #e6e3dc; background: rgba(255, 255, 255, 0.08); }
+  #hide svg, #show svg { width: 12px; height: 12px; }
+  #show {
+    position: fixed; left: 50%; transform: translateX(-50%);
+    bottom: max(1rem, env(safe-area-inset-bottom));
+    display: flex; gap: 7px; padding: 0 12px 0 8px;
+    font: 12px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    background: rgba(14, 14, 16, 0.55); color: #c9c6bf;
+    opacity: 0.55; transition: opacity 0.3s ease;
+  }
+  #show:hover, #show:focus-visible { opacity: 1; }
+  #show[hidden] { display: none; }
+  #show svg { width: 16px; height: 16px; }
+  #panel.idle:hover, #panel:focus-within { opacity: 1; }
+  #readout { display: flex; align-items: baseline; justify-content: center; gap: 0.6em; flex-wrap: wrap; margin-bottom: 8px; }
+  #phaseName { font-size: 16px; font-weight: 500; letter-spacing: 0.01em; }
+  #phaseInfo { color: #9a978f; font-variant-numeric: tabular-nums; }
+  .row { display: flex; align-items: center; gap: 10px; }
+  .btn {
+    flex: none; height: 30px; min-width: 30px; padding: 0 10px; box-sizing: border-box;
+    display: grid; place-items: center;
+    background: rgba(255, 255, 255, 0.06); color: #e6e3dc;
+    border: 1px solid rgba(255, 255, 255, 0.10); border-radius: 999px;
+    font: inherit; font-size: 12px; letter-spacing: 0.04em; cursor: pointer;
+  }
+  .btn:hover { background: rgba(255, 255, 255, 0.12); }
+  .btn:focus-visible { outline: 2px solid rgba(240, 220, 180, 0.6); outline-offset: 2px; }
+  #play { padding: 0; width: 30px; }
+  #play svg { width: 12px; height: 12px; fill: currentColor; }
+  #now.on { color: #f3d9a4; border-color: rgba(243, 217, 164, 0.35); }
+  .track { position: relative; flex: 1; min-width: 0; }
+  #age {
+    --thumb: 18px;
+    -webkit-appearance: none; appearance: none; display: block;
+    width: 100%; height: 30px; margin: 0; background: transparent; cursor: pointer;
+  }
+  #age::-webkit-slider-runnable-track { height: 6px; border-radius: 3px; background: var(--grad); }
+  #age::-moz-range-track { height: 6px; border-radius: 3px; background: var(--grad); }
+  #age::-webkit-slider-thumb {
+    -webkit-appearance: none; width: var(--thumb); height: var(--thumb); margin-top: -6px;
+    border-radius: 50%; background: #f1eee7; border: 0;
+    box-shadow: 0 0 0 4px rgba(241, 238, 231, 0.12), 0 1px 4px rgba(0, 0, 0, 0.6);
+  }
+  #age::-moz-range-thumb {
+    width: var(--thumb); height: var(--thumb); border-radius: 50%; background: #f1eee7; border: 0;
+    box-shadow: 0 0 0 4px rgba(241, 238, 231, 0.12), 0 1px 4px rgba(0, 0, 0, 0.6);
+  }
+  #age:focus-visible { outline: none; }
+  #age:focus-visible::-webkit-slider-thumb { box-shadow: 0 0 0 4px rgba(240, 220, 180, 0.45); }
+  #age:focus-visible::-moz-range-thumb { box-shadow: 0 0 0 4px rgba(240, 220, 180, 0.45); }
+  #marks { position: relative; height: 20px; margin: 2px 9px 0; }
+  #marks button {
+    position: absolute; top: 0; width: 20px; height: 20px; margin-left: -10px; padding: 0;
+    background: none; border: 0; border-radius: 50%; cursor: pointer; opacity: 0.75;
+  }
+  #marks button:hover, #marks button:focus-visible { opacity: 1; outline: none; }
+  #marks button:focus-visible { box-shadow: 0 0 0 2px rgba(240, 220, 180, 0.6); }
+  #marks svg { display: block; width: 16px; height: 16px; margin: 2px; }
+  #earthView {
+    font: 12px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    position: fixed; left: 50%; transform: translateX(-50%);
+    bottom: calc(max(1rem, env(safe-area-inset-bottom)) + 118px);
+  }
+  body.ui-off #earthView { bottom: calc(max(1rem, env(safe-area-inset-bottom)) + 44px); }
+  @media (max-width: 480px) {
+    #panel { padding: 10px 12px; }
+    #phaseInfo { font-size: 12px; }
+  }
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+<div id="loading">Loading the Moon…</div>
+<div id="corner">Drag to turn · scroll or pinch to zoom · double-click for full screen · H hides the phase control<br>
+Imagery and relief: NASA / GSFC / Arizona State University (LRO)</div>
+<button class="btn" id="earthView" type="button" hidden>Back to the view from Earth</button>
+<div id="panel">
+  <button class="btn" id="hide" type="button" aria-label="Hide the phase control (H)" title="Hide (H)"><svg viewBox="0 0 12 12" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M2.5 4.5L6 8l3.5-3.5"/></svg></button>
+  <div id="readout"><span id="phaseName">–</span><span id="phaseInfo"></span></div>
+  <div class="row">
+    <button class="btn" id="play" type="button" aria-label="Play the lunar cycle"><svg viewBox="0 0 12 12" aria-hidden="true"><path d="M2 1l9 5-9 5z"/></svg></button>
+    <div class="track">
+      <input id="age" type="range" min="0" max="29.530589" step="0.01" value="14.77" aria-label="Age of the Moon (days since new moon)">
+    </div>
+    <button class="btn" id="now" type="button" title="The Moon's phase right now">Now</button>
+  </div>
+  <div class="row"><span style="width:30px;flex:none"></span><div id="marks" class="track"></div><span id="nowSpacer" style="flex:none"></span></div>
+</div>
+<button class="btn" id="show" type="button" hidden aria-label="Show the phase control (H)" title="Show the phase control (H)"><span id="showIcon"></span><span>Phase</span></button>
+<div id="msg" hidden>Your browser does not support WebGL2,<br>which is required to display the Moon.</div>
+
+<script>
+(() => {
+'use strict';
+
+// ---------------------------------------------------------------------------
+// Parameters
+//   ?phase=7.4      start at this age (days since new moon; the current phase otherwise)
+//   ?speed=2        play the lunar cycle twice as fast (one lunation every 30 s at speed 1)
+//   ?earthshine=2   twice as much earthshine (0: none)
+//   ?relief=2       exaggerate the relief
+//   ?ui=0           start with the phase control hidden (?ui=1: shown; remembered otherwise)
+//   ?q=0.7          force the render resolution (adaptive otherwise)
+//   ?tex=4k         lighter textures
+//   ?grain=0        no photographic grain (?grain=2: twice as strong)
+// ---------------------------------------------------------------------------
+const params = new URLSearchParams(location.search);
+const num = (k, def) => { const v = parseFloat(params.get(k)); return Number.isFinite(v) ? v : def; };
+const forcedQ = parseFloat(params.get('q'));
+const SPEED = num('speed', 1);
+const EARTHSHINE = Math.max(0, num('earthshine', 1));
+const RELIEF = Math.max(0, num('relief', 1));
+const GRAIN = Math.max(0, num('grain', 1));
+
+const SYNODIC = 29.530589;        // days: mean lunation
+const CYCLE_S = 30;               // seconds per lunation when playing (speed 1)
+const DEG = Math.PI / 180;
+
+const canvas = document.getElementById('gl');
+const gl = canvas.getContext('webgl2', {
+  antialias: false, alpha: false, depth: false, stencil: false,
+  premultipliedAlpha: false, powerPreference: 'high-performance'
+});
+if (!gl) { document.getElementById('msg').hidden = false; document.getElementById('panel').hidden = true; return; }
+
+// ---------------------------------------------------------------------------
+// Shaders
+// ---------------------------------------------------------------------------
+const VS = `#version 300 es
+in vec2 aPos;
+out vec2 vUv;
+void main() { vUv = aPos * 0.5 + 0.5; gl_Position = vec4(aPos, 0.0, 1.0); }`;
+
+const NOISE_GLSL = `
+float hash13(vec3 p) {
+  p = fract(p * 0.1031);
+  p += dot(p, p.zyx + 31.32);
+  return fract((p.x + p.y) * p.z);
+}
+`;
+
+// Moon frame: +y north pole, +x east (on the right as seen from Earth), +z towards the Earth.
+// Radius 1.
+const SCENE_FS = `#version 300 es
+precision highp float;
+in vec2 vUv;
+out vec4 fragColor;
+uniform sampler2D uColor;          // albedo (LROC WAC mosaic), sRGB
+uniform sampler2D uHeight;         // elevation (LOLA), km
+uniform vec3 uCamPos, uCamRight, uCamUp, uCamFwd, uSun;
+uniform float uTanF, uAspect, uShift, uTime, uFade, uExposure, uEarthshine, uRelief;
+uniform float uHTexel;             // texel size of the elevation map (rad, at the equator)
+uniform vec2 uRes;
+${NOISE_GLSL}
+
+#define PI 3.14159265
+const vec3 EARTH = vec3(0.0, 0.0, 1.0);
+const float KM = 1.0 / 1737.4;      // km -> Moon radii
+const float SUN_R = 0.00465;        // angular radius of the Sun (rad): soft shadow edges
+
+vec3 rayDir(vec2 uv) {
+  // (lens shift: the Moon sits in the space above the phase panel)
+  return normalize(uCamFwd + uv.x * uAspect * uTanF * uCamRight + (uv.y - uShift) * uTanF * uCamUp);
+}
+// shift of the hit point when moving to the neighboring pixel (for texture filtering)
+vec3 footprint(vec3 rdn, vec3 rd, float t, vec3 n) {
+  float dn = min(dot(rdn, n), -1e-3);
+  vec3 dp = rdn * (t * dot(rd, n) / dn) - rd * t;
+  float l = length(dp);
+  return l > 0.05 ? dp * (0.05 / l) : dp;
+}
+
+// --- equirectangular maps, longitude 0 at the center, east to the right ---
+vec2 lonlat(vec3 d) {
+  d = normalize(d);
+  return vec2(atan(d.x, d.z) * (0.5 / PI) + 0.5, 0.5 - asin(clamp(d.y, -1.0, 1.0)) / PI);
+}
+// change in coordinates for a small offset dd (exact: no seam on the far side)
+vec2 dLonlat(vec3 d, vec3 dd) {
+  float r2 = max(d.x * d.x + d.z * d.z, 1e-6);
+  return vec2((d.z * dd.x - d.x * dd.z) / r2 * (0.5 / PI), -dd.y / sqrt(r2) / PI);
+}
+float elev(vec3 d, float lod) { return textureLod(uHeight, lonlat(d), lod).r * KM * uRelief; }
+
+// --- photometry of the lunar regolith ---
+// McEwen's lunar-Lambert: Lommel-Seeliger (the full Moon is as bright at the limb as at the
+// center) blending into Lambert as the phase angle grows.
+float lunarL(float aDeg) {
+  return clamp(1.0 + aDeg * (-0.019 + aDeg * (2.42e-4 - aDeg * 1.46e-6)), 0.0, 1.0);
+}
+// phase function: opposition surge (shadow hiding + coherent backscatter) and the darkening of
+// a rough surface at large phase angles
+float phaseFn(float a) {
+  return (1.0 + 0.85 / (1.0 + tan(0.5 * min(a, 3.1)) / 0.06)) * exp(-0.75 * a);
+}
+float reflectance(float mu0, float mu, float a) {
+  float L = lunarL(a / PI * 180.0);
+  return (2.0 * L * mu0 / (mu0 + max(mu, 0.02)) + (1.0 - L) * mu0) * phaseFn(a);
+}
+// cosine of incidence over the Sun's disk (a smooth terminator rather than a sharp line)
+float softCos(float x) {
+  return x > SUN_R ? x : (x < -SUN_R ? 0.0 : (x + SUN_R) * (x + SUN_R) / (4.0 * SUN_R));
+}
+
+// Cast shadows: march over the elevation map towards the Sun and track the highest horizon.
+// tanE: elevation of the Sun above the (spherical) horizon; sizes in Moon radii.
+float sunVisibility(vec3 n, vec3 L, float h0, float fp) {
+  float sinE = dot(n, L);
+  vec3 Lt = L - n * sinE;
+  float lt = max(length(Lt), 1e-5);
+  vec3 dir = Lt / lt;
+  float tanE = sinE / lt;
+  if (tanE > 0.85) return 1.0;                      // sun high: no wall is steep enough
+  if (tanE < -0.09) return 0.0;                     // deep night: no peak is tall enough
+  const int N = 30;
+  float s0 = max(0.6 * uHTexel, 0.7 * fp);
+  float sMax = clamp(0.009 / max(tanE, 0.0), 6.0 * s0, 0.14);
+  float k = pow(sMax / s0, 1.0 / float(N - 1));
+  // (jitter: no stair-stepped shadow edges)
+  float s = s0 * mix(1.0, k, hash13(vec3(gl_FragCoord.xy, fract(uTime * 0.37) * 61.0)));
+  float hor = -1e3;
+  for (int i = 0; i < N; i++) {
+    float lod = max(0.0, log2(s * (k - 1.0) / uHTexel));
+    float h = elev(n * cos(s) + dir * sin(s), lod);
+    hor = max(hor, (h - h0) / s - 0.5 * s);         // curvature: the ground falls away as s²/2
+    s *= k;
+  }
+  // the Sun is a disk: partial shadow while it sets behind the horizon
+  return clamp((tanE - hor) / (2.0 * SUN_R) + 0.5, 0.0, 1.0);
+}
+
+vec3 shadeMoon(vec3 n, vec3 rd, vec2 uv, float t) {
+  vec3 V = -rd;
+  vec3 L = uSun;
+  // pixel footprint on the ground (for filtering)
+  vec3 gx = footprint(rayDir(uv + vec2(2.0 / uRes.x, 0.0)), rd, t, n);
+  vec3 gy = footprint(rayDir(uv + vec2(0.0, 2.0 / uRes.y)), rd, t, n);
+  float fp = sqrt(length(gx) * length(gy));
+  vec2 g1 = dLonlat(n, gx), g2 = dLonlat(n, gy);
+
+  // --- relief: normal from the elevation map, at the scale of the pixel ---
+  vec3 t1 = normalize(cross(abs(n.y) < 0.999 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0), n));   // east
+  vec3 t2 = cross(n, t1);                                                                           // north
+  float e = max(uHTexel, 0.5 * fp);
+  float lod = max(0.0, log2(e / uHTexel));
+  float h0 = elev(n, lod);
+  vec2 gH = vec2(elev(n + t1 * e, lod) - elev(n - t1 * e, lod),
+                 elev(n + t2 * e, lod) - elev(n - t2 * e, lod)) / (2.0 * e);
+  // at the limb, slopes facing away from us are hidden behind the relief in front of them:
+  // fade the relief out there rather than show them
+  gH *= smoothstep(0.02, 0.3, dot(n, V));
+  vec3 ns = normalize(n - gH.x * t1 - gH.y * t2);
+
+  // --- albedo: LROC colors, nearly grey, as the eye (and a camera) sees them ---
+  vec3 alb = textureGrad(uColor, lonlat(n), g1, g2).rgb;   // linear (sRGB texture)
+  float lum = dot(alb, vec3(0.2126, 0.7152, 0.0722));
+  alb = mix(vec3(lum), alb, 0.55) * vec3(1.0, 0.975, 0.94);
+  alb *= pow(max(lum, 1e-4) / 0.3, 0.15);                  // a little more contrast between maria and highlands
+
+  // --- sunlight ---
+  float a = acos(clamp(dot(L, V), -1.0, 1.0));            // phase angle
+  float mu0 = softCos(dot(ns, L));
+  float sun = 0.0;
+  if (mu0 > 0.0 || dot(n, L) > -0.09) {
+    float vis = sunVisibility(n, L, h0, fp);
+    // near the limb a pixel spans many kilometres: shadows there would only be noise
+    vis = mix(vis, clamp(dot(n, L) / (2.0 * SUN_R) + 0.5, 0.0, 1.0), smoothstep(3.0 * uHTexel, 12.0 * uHTexel, fp));
+    // seen from close to the Sun's direction (full Moon), shadows hide behind the relief that casts them
+    vis = mix(1.0, vis, smoothstep(0.02, 0.15, a));
+    sun = reflectance(mu0, dot(ns, V), a) * vis;
+  }
+  // --- earthshine: sunlight reflected by the Earth, bluish, strongest around new moon ---
+  float aE = acos(clamp(dot(EARTH, V), -1.0, 1.0));
+  float earth = reflectance(max(dot(ns, EARTH), 0.0), dot(ns, V), aE) * uEarthshine;
+  return alb * (sun * vec3(1.0, 0.995, 0.985) + earth * vec3(0.72, 0.86, 1.12));
+}
+
+vec3 aces(vec3 x) {
+  return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
+}
+
+void main() {
+  vec2 uv = vUv * 2.0 - 1.0;
+  vec3 rd = rayDir(uv);
+  vec3 ro = uCamPos;
+  // ray-sphere intersection, written to stay accurate from far away
+  float b = dot(ro, rd);
+  vec3 q = ro - b * rd;                      // point of the ray closest to the center
+  float h2 = 1.0 - dot(q, q);
+  vec3 col = vec3(0.0);
+  float cover = 0.0;
+  if (b < 0.0) {
+    // antialiased limb: coverage from the distance to the edge, in pixels
+    float px = 2.0 * uTanF / uRes.y * (-b);
+    float dEdge = (sqrt(max(dot(q, q), 0.0)) - 1.0) / px;
+    cover = clamp(0.5 - dEdge, 0.0, 1.0);
+    if (cover > 0.0) {
+      float hh = sqrt(max(h2, 0.0));
+      vec3 n = normalize(q - hh * rd);
+      col = shadeMoon(n, rd, uv, -b - hh) * cover;
+    }
+  }
+  col = aces(col * uExposure);
+  col = pow(col, vec3(1.0 / 2.2));
+  col += (hash13(vec3(gl_FragCoord.xy, fract(uTime) * 917.0)) - 0.5) / 255.0;
+  fragColor = vec4(max(col, 0.0) * uFade, 1.0);
+}`;
+
+// Final pass, at screen resolution: upscale the scene + photographic grain (sensor noise)
+const POST_FS = `#version 300 es
+precision highp float;
+in vec2 vUv;
+out vec4 fragColor;
+uniform sampler2D uScene;
+uniform float uGrain, uSeed, uPx;
+${NOISE_GLSL}
+float vgrain(vec2 p, float s) {
+  vec2 i = floor(p), f = fract(p);
+  f = f * f * (3.0 - 2.0 * f);
+  return mix(mix(hash13(vec3(i, s)), hash13(vec3(i + vec2(1, 0), s)), f.x),
+             mix(hash13(vec3(i + vec2(0, 1), s)), hash13(vec3(i + vec2(1, 1), s)), f.x), f.y);
+}
+void main() {
+  vec3 col = texture(uScene, vUv).rgb;
+  vec2 p = gl_FragCoord.xy / (1.25 * uPx);
+  float nL = (vgrain(p, uSeed) - 0.5) * 1.6 + (hash13(vec3(gl_FragCoord.xy, uSeed + 5.3)) - 0.5) * 0.7;
+  vec3 nC = vec3(vgrain(p * 0.8, uSeed + 11.1), vgrain(p * 0.8, uSeed + 23.7), vgrain(p * 0.8, uSeed + 37.9)) - 0.5;
+  vec3 n = vec3(nL) + nC * 0.45;
+  // like a sensor: strongest in the mid-tones and shadows, weak in deep black and highlights
+  float l = dot(col, vec3(0.2126, 0.7152, 0.0722));
+  float amp = uGrain * (0.010 + 0.13 * l * (1.0 - l) + 0.02 * smoothstep(0.0, 0.08, l) * (1.0 - l));
+  fragColor = vec4(max(col + n * amp, 0.0), 1.0);
+}`;
+
+function compile(type, src) {
+  const s = gl.createShader(type);
+  gl.shaderSource(s, src);
+  gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+  return s;
+}
+function program(fs) {
+  const p = gl.createProgram();
+  gl.attachShader(p, compile(gl.VERTEX_SHADER, VS));
+  gl.attachShader(p, compile(gl.FRAGMENT_SHADER, fs));
+  gl.bindAttribLocation(p, 0, 'aPos');
+  gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+  const u = {};
+  const n = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS);
+  for (let i = 0; i < n; i++) {
+    const name = gl.getActiveUniform(p, i).name;
+    u[name] = gl.getUniformLocation(p, name);
+  }
+  return { p, u };
+}
+
+let progScene, progPost;
+try {
+  progScene = program(SCENE_FS);
+  progPost = program(POST_FS);
+} catch (e) {
+  console.error(e);
+  document.getElementById('msg').hidden = false;
+  return;
+}
+
+const vao = gl.createVertexArray();
+gl.bindVertexArray(vao);
+gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+gl.enableVertexAttribArray(0);
+gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+
+// ---------------------------------------------------------------------------
+// Maps: LROC color mosaic (8K or 4K) and LOLA elevation (4096 or 2048 wide, 16-bit PNG,
+// 2 m steps from -9.5 km)
+// ---------------------------------------------------------------------------
+const maxTex = gl.getParameter(gl.MAX_TEXTURE_SIZE);
+const bigScreen = Math.max(screen.width, screen.height) * (window.devicePixelRatio || 1) >= 1600;
+const TEX_K = params.get('tex') === '4k' || maxTex < 8192 || !bigScreen ? 4 : 8;
+const aniso = gl.getExtension('EXT_texture_filter_anisotropic');
+const floatLinear = gl.getExtension('OES_texture_float_linear');
+const H_MIN = -9.5, H_STEP = 0.002;   // km
+
+function setWrap(min) {
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, min);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT);         // longitude: wrap around
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+}
+function makeColorTexture(img) {
+  const tex = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, tex);
+  gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.SRGB8_ALPHA8, gl.RGBA, gl.UNSIGNED_BYTE, img);
+  gl.generateMipmap(gl.TEXTURE_2D);
+  setWrap(gl.LINEAR_MIPMAP_LINEAR);
+  if (aniso) gl.texParameterf(gl.TEXTURE_2D, aniso.TEXTURE_MAX_ANISOTROPY_EXT,
+    Math.min(8, gl.getParameter(aniso.MAX_TEXTURE_MAX_ANISOTROPY_EXT)));
+  return tex;
+}
+// float elevation texture with its mipmaps computed here (float formats can't always
+// generate their own)
+function makeHeightTexture(data, w, h) {
+  const tex = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, tex);
+  gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
+  // 32-bit where it can be filtered, otherwise half floats (precise to 2-8 m: enough)
+  const internal = floatLinear ? gl.R32F : gl.R16F;
+  let level = 0;
+  for (;;) {
+    gl.texImage2D(gl.TEXTURE_2D, level, internal, w, h, 0, gl.RED, gl.FLOAT, data);
+    if (w === 1 && h === 1) break;
+    const nw = Math.max(1, w >> 1), nh = Math.max(1, h >> 1);
+    const next = new Float32Array(nw * nh);
+    const sx = w > 1 ? 2 : 1, sy = h > 1 ? 2 : 1;
+    for (let y = 0; y < nh; y++) {
+      const r0 = y * sy * w, r1 = (y * sy + sy - 1) * w;
+      for (let x = 0; x < nw; x++) {
+        const c0 = x * sx, c1 = c0 + sx - 1;
+        next[y * nw + x] = 0.25 * (data[r0 + c0] + data[r0 + c1] + data[r1 + c0] + data[r1 + c1]);
+      }
+    }
+    data = next; w = nw; h = nh; level++;
+  }
+  setWrap(gl.LINEAR_MIPMAP_LINEAR);
+  return tex;
+}
+function loadImage(url) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => (img.decode ? img.decode().catch(() => {}) : Promise.resolve()).then(() => resolve(img));
+    img.onerror = () => reject(new Error('Image not found: ' + url));
+    img.src = url;
+  });
+}
+// Minimal decoder for 16-bit greyscale PNGs: browsers would reduce them to 8 bits, which turns
+// the gentle slopes of the maria into terraces.
+async function loadHeight16(url) {
+  const res = await fetch(url);
+  if (!res.ok) throw new Error('Image not found: ' + url);
+  const buf = new Uint8Array(await res.arrayBuffer());
+  const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  let p = 8, w = 0, h = 0;
+  const idat = [];
+  while (p + 8 <= buf.length) {
+    const len = dv.getUint32(p);
+    const type = String.fromCharCode(buf[p + 4], buf[p + 5], buf[p + 6], buf[p + 7]);
+    if (type === 'IHDR') {
+      w = dv.getUint32(p + 8); h = dv.getUint32(p + 12);
+      if (buf[p + 16] !== 16 || buf[p + 17] !== 0 || buf[p + 20] !== 0) throw new Error('Unexpected PNG format: ' + url);
+    } else if (type === 'IDAT') idat.push(buf.subarray(p + 8, p + 8 + len));
+    else if (type === 'IEND') break;
+    p += 12 + len;
+  }
+  const stream = new Blob(idat).stream().pipeThrough(new DecompressionStream('deflate'));
+  const raw = new Uint8Array(await new Response(stream).arrayBuffer());
+  const stride = w * 2;
+  const cur = new Uint8Array(stride), prev = new Uint8Array(stride);
+  const out = new Float32Array(w * h);
+  for (let y = 0; y < h; y++) {
+    const o = y * (stride + 1), f = raw[o];
+    for (let x = 0; x < stride; x++) {
+      const r = raw[o + 1 + x];
+      const a = x >= 2 ? cur[x - 2] : 0, b = prev[x], c = x >= 2 ? prev[x - 2] : 0;
+      let v;
+      if (f === 0) v = r;
+      else if (f === 1) v = r + a;
+      else if (f === 2) v = r + b;
+      else if (f === 3) v = r + ((a + b) >> 1);
+      else {
+        const pp = a + b - c, pa = Math.abs(pp - a), pb = Math.abs(pp - b), pc = Math.abs(pp - c);
+        v = r + (pa <= pb && pa <= pc ? a : pb <= pc ? b : c);
+      }
+      cur[x] = v;
+    }
+    for (let x = 0, i = y * w; x < w; x++, i++) out[i] = H_MIN + H_STEP * ((cur[2 * x] << 8) | cur[2 * x + 1]);
+    prev.set(cur);
+  }
+  return { data: out, w, h };
+}
+
+const maps = { color: null, height: null, hW: 4096 };
+let readyAt = -1;
+Promise.all([
+  loadImage(`textures/color_${TEX_K}k.jpg`),
+  loadHeight16(`textures/height_${TEX_K}k.png`)
+]).then(([color, height]) => {
+  try {
+    maps.color = makeColorTexture(color);
+  } catch (e) {
+    // when the file is opened directly (file://), the browser refuses images in WebGL
+    throw new Error('Textures rejected by the browser: open the page through a web server.');
+  }
+  maps.height = makeHeightTexture(height.data, height.w, height.h);
+  maps.hW = height.w;
+  readyAt = performance.now();
+  document.getElementById('loading').hidden = true;
+}).catch(err => {
+  console.error(err);
+  const m = document.getElementById('msg');
+  m.textContent = /fetch/i.test(err.message) && location.protocol === 'file:'
+    ? 'Open the page through a web server to load the Moon’s maps.' : err.message;
+  m.hidden = false;
+  document.getElementById('loading').hidden = true;
+});
+
+// ---------------------------------------------------------------------------
+// Render target (adaptive resolution, then upscaled to screen size)
+// ---------------------------------------------------------------------------
+let target = null, sceneW = 0, sceneH = 0;
+let renderScale = Number.isFinite(forcedQ) ? Math.max(0.2, Math.min(1, forcedQ)) : 1;
+
+function buildTarget() {
+  const w = Math.max(16, Math.round(canvas.width * renderScale));
+  const h = Math.max(16, Math.round(canvas.height * renderScale));
+  if (target && w === sceneW && h === sceneH) return;
+  if (target) { gl.deleteTexture(target.tex); gl.deleteFramebuffer(target.fb); }
+  sceneW = w; sceneH = h;
+  const tex = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, tex);
+  gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, w, h);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  const fb = gl.createFramebuffer();
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+  target = { tex, fb };
+}
+
+let cssW = 0, cssH = 0;
+function resize() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const w = window.innerWidth, h = window.innerHeight;
+  if (w === cssW && h === cssH && canvas.width === Math.round(w * dpr)) return;
+  cssW = w; cssH = h;
+  canvas.width = Math.round(w * dpr);
+  canvas.height = Math.round(h * dpr);
+  buildTarget();
+}
+
+// ---------------------------------------------------------------------------
+// Phase. The Moon always shows the Earth the same face: the phase is the direction of the Sun
+// around it, seen from the Earth (+z). Waxing, the Sun is on the right (east of the Moon in
+// the sky, as seen from the northern hemisphere).
+// ---------------------------------------------------------------------------
+const v3 = {
+  mul: (a, s) => [a[0] * s, a[1] * s, a[2] * s],
+  dot: (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2],
+  cross: (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]],
+  norm: a => { const l = Math.hypot(a[0], a[1], a[2]) || 1; return [a[0] / l, a[1] / l, a[2] / l]; }
+};
+const wrapAge = d => ((d % SYNODIC) + SYNODIC) % SYNODIC;
+function sunDir(age) {
+  const th = 2 * Math.PI * age / SYNODIC;
+  // the Sun stays within ~1.5° of the lunar equator
+  return v3.norm([Math.sin(th), Math.sin(1.2 * DEG), -Math.cos(th)]);
+}
+// age of the Moon right now, from a known new moon and the mean lunation (within ~half a day)
+function ageNow() {
+  const NEW_MOON = Date.UTC(2000, 0, 6, 18, 14);
+  return wrapAge((Date.now() - NEW_MOON) / 86400000);
+}
+// the same photometry as in the shader (JS copy), for the exposure
+function phaseFn(a) {
+  return (1 + 0.85 / (1 + Math.tan(0.5 * Math.min(a, 3.1)) / 0.06)) * Math.exp(-0.75 * a);
+}
+function lunarL(aDeg) {
+  return Math.max(0, Math.min(1, 1 + aDeg * (-0.019 + aDeg * (2.42e-4 - aDeg * 1.46e-6))));
+}
+// brightest point of the disk at phase angle a (relative to the full Moon): the subsolar point
+// while it is in view, then the bright limb
+function peakBrightness(a) {
+  const L = lunarL(a / DEG);
+  const r = a <= Math.PI / 2 ? 2 * L / (1 + Math.cos(a)) + (1 - L) : 2 * L + (1 - L) * Math.sin(a);
+  return r * phaseFn(a) / phaseFn(0);
+}
+const PHASES = [
+  ['New Moon', 'new'], ['Waxing Crescent', 'wxc'], ['First Quarter', 'fq'], ['Waxing Gibbous', 'wxg'],
+  ['Full Moon', 'full'], ['Waning Gibbous', 'wng'], ['Last Quarter', 'lq'], ['Waning Crescent', 'wnc']
+];
+function phaseName(age) {
+  // principal phases: within a day of the exact instant
+  const q = age / (SYNODIC / 4), k = Math.round(q);
+  if (Math.abs(q - k) * SYNODIC / 4 < 1) return PHASES[(k % 4) * 2][0];
+  return PHASES[Math.floor(q) * 2 + 1][0];
+}
+
+// ---------------------------------------------------------------------------
+// Phase panel
+// ---------------------------------------------------------------------------
+const ui = {
+  panel: document.getElementById('panel'),
+  slider: document.getElementById('age'),
+  name: document.getElementById('phaseName'),
+  info: document.getElementById('phaseInfo'),
+  play: document.getElementById('play'),
+  now: document.getElementById('now'),
+  marks: document.getElementById('marks'),
+  earthView: document.getElementById('earthView'),
+  hide: document.getElementById('hide'),
+  show: document.getElementById('show'),
+  showIcon: document.getElementById('showIcon')
+};
+const startAge = params.has('phase') ? wrapAge(num('phase', 14.77)) : ageNow();
+const phase = { target: startAge, shown: startAge, playing: false, following: !params.has('phase') };
+ui.slider.value = startAge.toFixed(2);
+
+// the track shows how much of the disk is lit
+{
+  const stops = [];
+  for (let i = 0; i <= 24; i++) {
+    const k = (1 - Math.cos(2 * Math.PI * i / 24)) / 2;
+    const v = Math.round(40 + 175 * Math.pow(k, 0.8));
+    stops.push(`rgb(${v},${v - 2},${v - 6}) ${(i / 24 * 100).toFixed(1)}%`);
+  }
+  ui.slider.style.setProperty('--grad', `linear-gradient(90deg, ${stops.join(',')})`);
+}
+// small phase icons under the track (lit part bounded by the limb and the terminator ellipse)
+function phaseIcon(age) {
+  const th = 2 * Math.PI * age / SYNODIC, r = 7;
+  const rx = Math.abs(Math.cos(th)) * r;
+  const waxing = th < Math.PI, gibbous = Math.cos(th) < 0;
+  const d = `M8 1 A${r} ${r} 0 0 1 8 15 A${rx.toFixed(2)} ${r} 0 0 ${gibbous ? 1 : 0} 8 1Z`;
+  return `<svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="7" fill="#2a2a2c"/>` +
+    (age > 0.05 && age < SYNODIC - 0.05 ? `<path d="${d}" fill="#ece8df"${waxing ? '' : ' transform="matrix(-1 0 0 1 16 0)"'}/>` : '') +
+    `<circle cx="8" cy="8" r="7" fill="none" stroke="rgba(255,255,255,0.22)" stroke-width="0.8"/></svg>`;
+}
+for (let i = 0; i <= 8; i++) {
+  const age = i === 8 ? SYNODIC : i * SYNODIC / 8;
+  const b = document.createElement('button');
+  b.type = 'button';
+  b.style.left = `${i / 8 * 100}%`;
+  b.title = PHASES[i % 8][0];
+  b.setAttribute('aria-label', PHASES[i % 8][0]);
+  b.innerHTML = phaseIcon(i % 8 === 0 ? 0 : age);
+  b.addEventListener('click', () => setAge(i === 8 ? SYNODIC : age, true));
+  ui.marks.appendChild(b);
+}
+document.getElementById('nowSpacer').style.width = ui.now.offsetWidth + 'px';
+
+function setAge(a, fromButton) {
+  phase.target = fromButton ? a : wrapAge(a);
+  phase.following = false;
+  ui.slider.value = Math.min(SYNODIC, Math.max(0, a)).toFixed(2);
+}
+ui.slider.addEventListener('input', () => {
+  phase.target = parseFloat(ui.slider.value);
+  phase.following = false;
+});
+ui.now.addEventListener('click', () => {
+  setPlaying(false);
+  setAge(ageNow());
+  phase.following = true;
+});
+function setPlaying(on) {
+  phase.playing = on;
+  ui.play.innerHTML = on
+    ? '<svg viewBox="0 0 12 12" aria-hidden="true"><path d="M2 1h3v10H2zM7 1h3v10H7z"/></svg>'
+    : '<svg viewBox="0 0 12 12" aria-hidden="true"><path d="M2 1l9 5-9 5z"/></svg>';
+  ui.play.setAttribute('aria-label', on ? 'Pause' : 'Play the lunar cycle');
+  if (on) phase.following = false;
+}
+ui.play.addEventListener('click', () => setPlaying(!phase.playing));
+window.addEventListener('keydown', e => {
+  if (e.target.tagName === 'INPUT' && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) return;
+  if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+    setAge(phase.target + (e.key === 'ArrowRight' ? 1 : -1) * (e.shiftKey ? 0.1 : 1));
+  } else if ((e.key === 'h' || e.key === 'H') && !e.ctrlKey && !e.metaKey && !e.altKey) {
+    setPanelHidden(!panelHidden, true);
+  } else if (e.key === ' ' && e.target.tagName !== 'BUTTON') {
+    e.preventDefault();
+    setPlaying(!phase.playing);
+  } else return;
+  wake();
+});
+
+// the panel can be hidden (button, H key or ?ui=0); the choice is remembered
+let panelHidden = false;
+function setPanelHidden(h, moveFocus) {
+  panelHidden = h;
+  ui.panel.classList.toggle('off', h);
+  ui.panel.setAttribute('aria-hidden', h);
+  ui.show.hidden = !h;
+  document.body.classList.toggle('ui-off', h);
+  try { localStorage.setItem('moon.panel', h ? 'hidden' : 'shown'); } catch (e) {}
+  if (moveFocus) (h ? ui.show : ui.slider).focus({ preventScroll: true });
+}
+ui.hide.addEventListener('click', () => setPanelHidden(true, true));
+ui.show.addEventListener('click', () => setPanelHidden(false, true));
+{
+  let saved = null;
+  try { saved = localStorage.getItem('moon.panel'); } catch (e) {}
+  if (params.get('ui') === '0' || (params.get('ui') !== '1' && saved === 'hidden')) setPanelHidden(true, false);
+}
+
+// the panel fades out when the mouse rests, and comes back on movement
+let idleTimer = 0;
+function wake() {
+  ui.panel.classList.remove('idle');
+  clearTimeout(idleTimer);
+  idleTimer = setTimeout(() => ui.panel.classList.add('idle'), 3500);
+}
+window.addEventListener('pointermove', wake, { passive: true });
+window.addEventListener('pointerdown', wake, { passive: true });
+wake();
+
+let lastText = '';
+function updateReadout(age) {
+  const k = (1 - Math.cos(2 * Math.PI * age / SYNODIC)) / 2;
+  const name = phaseName(wrapAge(age + 1e-6));
+  const text = `${name}|Day ${age.toFixed(1)} · ${Math.round(k * 100)} % lit`;
+  if (text === lastText) return;
+  lastText = text;
+  ui.name.textContent = name;
+  ui.showIcon.innerHTML = phaseIcon(age);
+  ui.info.textContent = `Day ${age.toFixed(1)} · ${Math.round(k * 100)} % lit`;
+  ui.slider.setAttribute('aria-valuetext', `${name}, day ${age.toFixed(1)}, ${Math.round(k * 100)} percent lit`);
+}
+
+function updatePhase(dt) {
+  if (phase.playing) {
+    phase.target = wrapAge(phase.target + dt * SYNODIC / CYCLE_S * SPEED);
+    phase.shown = phase.target;
+    ui.slider.value = phase.target.toFixed(2);
+  } else {
+    if (phase.following) phase.target = ageNow();
+    // ease towards the target along the shortest way round the cycle
+    let d = phase.target - phase.shown;
+    d -= SYNODIC * Math.round(d / SYNODIC);
+    phase.shown += d * (1 - Math.exp(-dt * 7));
+    if (Math.abs(d) < 1e-4) phase.shown = phase.target;
+  }
+  ui.now.classList.toggle('on', phase.following);
+  const shownAge = phase.shown >= SYNODIC - 1e-6 ? SYNODIC : wrapAge(phase.shown);
+  updateReadout(shownAge);
+  return shownAge;
+}
+
+// ---------------------------------------------------------------------------
+// Camera: seen from the Earth (+z), ~60 Moon radii away with a long lens; drag to turn
+// around the Moon, wheel / pinch to zoom (narrower field).
+// ---------------------------------------------------------------------------
+const D = 60;
+const view = { yaw: 0, pitch: 0, zoom: 1, zoomS: 1, vyaw: 0, vpitch: 0, home: false, reserve: -1 };
+const cam = { pos: [0, 0, D], fwd: [0, 0, -1], right: [1, 0, 0], up: [0, 1, 0], tanF: 0.02, aspect: 1, shift: 0 };
+
+function updateCamera(dt) {
+  if (view.home) {
+    const k = 1 - Math.exp(-dt * 4);
+    view.yaw -= view.yaw * k; view.pitch -= view.pitch * k;
+    view.zoom += (1 - view.zoom) * k;
+    if (Math.abs(view.yaw) + Math.abs(view.pitch) < 1e-4) { view.yaw = view.pitch = 0; view.home = false; }
+  } else if (!dragging) {
+    view.yaw += view.vyaw * dt;
+    view.pitch += view.vpitch * dt;
+    const k = Math.exp(-dt * 3);
+    view.vyaw *= k; view.vpitch *= k;
+  }
+  view.yaw = Math.atan2(Math.sin(view.yaw), Math.cos(view.yaw));
+  view.pitch = Math.max(-1.45, Math.min(1.45, view.pitch));
+  view.zoomS += (view.zoom - view.zoomS) * (1 - Math.exp(-dt * 8));
+  const cp = Math.cos(view.pitch);
+  const pos = [cp * Math.sin(view.yaw) * D, Math.sin(view.pitch) * D, cp * Math.cos(view.yaw) * D];
+  const fwd = v3.norm(v3.mul(pos, -1));
+  const right = v3.norm(v3.cross(fwd, [0, 1, 0]));
+  const up = v3.cross(right, fwd);
+  const aspect = cssW / cssH;
+  // the disk fills ~86 % of the space above the panel (92 % of the width in portrait)
+  // (eases when the panel is hidden or shown)
+  const reserveTarget = panelHidden ? 0 : Math.min(ui.panel.offsetHeight + 24, cssH * 0.4);
+  view.reserve = view.reserve < 0 ? reserveTarget : view.reserve + (reserveTarget - view.reserve) * (1 - Math.exp(-dt * 6));
+  const reserve = view.reserve;
+  const radiusPx = Math.min(0.43 * (cssH - reserve), 0.46 * cssW);
+  const tanF = Math.tan(Math.asin(1 / D)) * (cssH / 2) / radiusPx / view.zoomS;
+  Object.assign(cam, { pos, fwd, right, up, aspect, tanF, shift: reserve / cssH });
+  ui.earthView.hidden = Math.abs(view.yaw) + Math.abs(view.pitch) < 0.03 || view.home;
+}
+
+const pointers = new Map();
+let dragging = false, pinch0 = 0, zoom0 = 1, lastMove = 0;
+canvas.addEventListener('pointerdown', e => {
+  canvas.setPointerCapture(e.pointerId);
+  pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  dragging = true;
+  view.home = false;
+  canvas.classList.add('drag');
+  view.vyaw = view.vpitch = 0;
+  if (pointers.size === 2) {
+    const [a, b] = [...pointers.values()];
+    pinch0 = Math.hypot(a.x - b.x, a.y - b.y); zoom0 = view.zoom;
+  }
+});
+canvas.addEventListener('pointermove', e => {
+  const p = pointers.get(e.pointerId);
+  if (!p) return;
+  const dx = e.clientX - p.x, dy = e.clientY - p.y;
+  p.x = e.clientX; p.y = e.clientY;
+  if (pointers.size === 1) {
+    const k = Math.PI / (0.78 * Math.min(cssW, cssH) * 1.6) / view.zoomS;
+    view.yaw -= dx * k;
+    view.pitch += dy * k;
+    const now = performance.now(), dts = Math.max(8, now - lastMove) / 1000;
+    lastMove = now;
+    view.vyaw = -dx * k / dts * 0.5 + view.vyaw * 0.5;
+    view.vpitch = dy * k / dts * 0.5 + view.vpitch * 0.5;
+  } else if (pointers.size === 2 && pinch0 > 0) {
+    const [a, b] = [...pointers.values()];
+    setZoom(zoom0 * Math.hypot(a.x - b.x, a.y - b.y) / pinch0);
+  }
+});
+function endPointer(e) {
+  pointers.delete(e.pointerId);
+  if (pointers.size === 0) {
+    dragging = false;
+    canvas.classList.remove('drag');
+    if (performance.now() - lastMove > 80) view.vyaw = view.vpitch = 0;
+  }
+  pinch0 = 0;
+}
+canvas.addEventListener('pointerup', endPointer);
+canvas.addEventListener('pointercancel', endPointer);
+function setZoom(z) { view.zoom = Math.max(1, Math.min(5, z)); view.home = false; }
+canvas.addEventListener('wheel', e => {
+  e.preventDefault();
+  setZoom(view.zoom * Math.exp(-e.deltaY * (e.deltaMode === 1 ? 0.05 : 0.0015)));
+}, { passive: false });
+canvas.addEventListener('dblclick', () => {
+  if (!document.fullscreenElement) document.documentElement.requestFullscreen?.().catch(() => {});
+  else document.exitFullscreen?.();
+});
+ui.earthView.addEventListener('click', () => { view.home = true; view.vyaw = view.vpitch = 0; });
+
+// ---------------------------------------------------------------------------
+// Render loop
+// ---------------------------------------------------------------------------
+let frames = 0, accTime = 0, lastNow = 0, lastAdjust = 0, frameCount = 0;
+const start = performance.now();
+const EXPOSURE = 0.62;
+
+function adaptQuality(now, dtMs) {
+  if (Number.isFinite(forcedQ)) return;
+  frames++; accTime += dtMs;
+  if (now - lastAdjust < 1500 || frames < 20) return;
+  const avg = accTime / frames;
+  frames = 0; accTime = 0; lastAdjust = now;
+  if (avg > 24 && renderScale > 0.35) { renderScale = Math.max(0.35, renderScale * 0.85); buildTarget(); }
+  else if (avg < 17.5 && renderScale < 1) { renderScale = Math.min(1, renderScale * 1.06); buildTarget(); }
+}
+
+function frame(now) {
+  requestAnimationFrame(frame);
+  resize();
+  const dtMs = lastNow ? Math.min(now - lastNow, 100) : 16;
+  lastNow = now;
+  if (document.hidden) return;
+  const dt = dtMs * 0.001;
+
+  const age = updatePhase(dt);
+  updateCamera(dt);
+
+  gl.bindVertexArray(vao);
+  if (readyAt < 0) {
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.viewport(0, 0, canvas.width, canvas.height);
+    gl.clearColor(0, 0, 0, 1);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    return;
+  }
+  if (now - readyAt > 3000) adaptQuality(now, dtMs);
+  const t = (now - start) * 0.001;
+
+  const sun = sunDir(age);
+  // exposure: like a camera, partly compensates the dimming of the Moon away from full
+  const aCam = Math.acos(Math.max(-1, Math.min(1, v3.dot(sun, v3.norm(cam.pos)))));
+  const exposure = EXPOSURE * Math.min(40, Math.pow(peakBrightness(aCam), -1.15));
+  // earthshine: follows the phase of the Earth seen from the Moon (full Earth at new moon)
+  const kEarth = (1 + v3.dot(sun, [0, 0, -1])) / 2;
+  // (the Earth's own phase law: a half Earth sends much less than half the light of a full one)
+  const earthshine = 0.0012 * EARTHSHINE * Math.pow(kEarth, 3);
+
+  gl.useProgram(progScene.p);
+  const U = progScene.u;
+  gl.activeTexture(gl.TEXTURE0);
+  gl.bindTexture(gl.TEXTURE_2D, maps.color);
+  gl.uniform1i(U.uColor, 0);
+  gl.activeTexture(gl.TEXTURE1);
+  gl.bindTexture(gl.TEXTURE_2D, maps.height);
+  gl.uniform1i(U.uHeight, 1);
+  gl.activeTexture(gl.TEXTURE0);
+  gl.uniform3fv(U.uCamPos, cam.pos);
+  gl.uniform3fv(U.uCamRight, cam.right);
+  gl.uniform3fv(U.uCamUp, cam.up);
+  gl.uniform3fv(U.uCamFwd, cam.fwd);
+  gl.uniform3fv(U.uSun, sun);
+  gl.uniform1f(U.uTanF, cam.tanF);
+  gl.uniform1f(U.uAspect, cam.aspect);
+  gl.uniform1f(U.uShift, cam.shift);
+  gl.uniform1f(U.uTime, t);
+  gl.uniform1f(U.uExposure, exposure);
+  gl.uniform1f(U.uEarthshine, earthshine);
+  gl.uniform1f(U.uRelief, RELIEF);
+  gl.uniform1f(U.uHTexel, 2 * Math.PI / maps.hW);
+  gl.uniform2f(U.uRes, sceneW, sceneH);
+  const fade = Math.min(1, (now - readyAt) / 1500);
+  gl.uniform1f(U.uFade, fade * fade * (3 - 2 * fade));
+
+  gl.bindFramebuffer(gl.FRAMEBUFFER, target.fb);
+  gl.viewport(0, 0, sceneW, sceneH);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+  // upscale to screen size + grain (at screen resolution, so it stays sharp)
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  gl.viewport(0, 0, canvas.width, canvas.height);
+  gl.useProgram(progPost.p);
+  gl.activeTexture(gl.TEXTURE0);
+  gl.bindTexture(gl.TEXTURE_2D, target.tex);
+  gl.uniform1i(progPost.u.uScene, 0);
+  gl.uniform1f(progPost.u.uGrain, GRAIN);
+  gl.uniform1f(progPost.u.uSeed, (frameCount++ % 4096) * 1.618);
+  gl.uniform1f(progPost.u.uPx, canvas.width / Math.max(cssW, 1));
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+}
+
+resize();
+requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
