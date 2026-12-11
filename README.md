@@ -115,12 +115,19 @@ its phase live.
   remembered). The panel fades out when the mouse rests.
 - **Interaction**: drag to turn around the Moon (including its far side), scroll or pinch to
   zoom, double-click for full screen; a button brings back the view from the Earth.
+- **Place names**: the **Names** button (top left) or **N** shows the names of the main maria,
+  craters, mountains, valleys and landing sites (Apollo, Luna, Chang'e, Chandrayaan-3, SLIM…),
+  on both sides of the Moon. More names appear as you zoom in, and names that would overlap a
+  more important one are left out. A click on a name opens a card (kind, size or landing date,
+  coordinates, a short note), outlines the feature on the Moon, and **Go there** turns and zooms
+  the view onto it; Esc closes the card. The choice is remembered.
 - **URL parameters**:
   - `?phase=7.4`: start at this age, in days (the current phase otherwise);
   - `?speed=2`: play the cycle twice as fast;
   - `?earthshine=2`: twice as much earthshine (`0`: none);
   - `?relief=2`: exaggerate the relief;
   - `?ui=0`: start with the phase control hidden (`?ui=1`: shown);
+  - `?labels=1`: start with the place names shown (`?labels=0`: hidden);
   - `?q=0.7`, `?tex=4k`, `?grain=0`: as for the Earth.
 - **Credits**: NASA's Scientific Visualization Studio
   ([CGI Moon Kit](https://svs.gsfc.nasa.gov/4720)), LRO / LROC (NASA / GSFC / Arizona State
