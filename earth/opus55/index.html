@@ -8,7 +8,9 @@
 <meta name="theme-color" content="#000000">
 <style>
   html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
-  canvas { position: fixed; inset: 0; width: 100%; height: 100%; display: block; }
+  canvas { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; }
+  canvas.globe { cursor: grab; }
+  canvas.globe.drag { cursor: grabbing; }
   #msg {
     position: fixed; inset: 0; display: grid; place-items: center; padding: 2rem;
     color: #8fb8ff; font: 16px/1.5 system-ui, sans-serif; text-align: center;
@@ -19,15 +21,166 @@
     color: rgba(170, 200, 255, 0.55); font: 14px/1.4 system-ui, sans-serif; letter-spacing: 0.05em;
   }
   #credit {
-    position: fixed; right: 0.6rem; bottom: 0.4rem; color: rgba(255, 255, 255, 0.28);
-    font: 10px/1.3 system-ui, sans-serif; pointer-events: none;
+    position: fixed; right: 0.6rem; bottom: max(0.4rem, env(safe-area-inset-bottom)); color: rgba(255, 255, 255, 0.28);
+    font: 10px/1.5 system-ui, sans-serif; pointer-events: none; text-align: right;
+  }
+
+  /* --- view and place-name buttons --- */
+  #tools {
+    position: fixed; right: 0.6rem; top: max(0.6rem, env(safe-area-inset-top));
+    display: flex; gap: 8px;
+  }
+  .btn {
+    flex: none; height: 30px; min-width: 30px; padding: 0 10px; box-sizing: border-box;
+    display: flex; align-items: center; justify-content: center; gap: 6px;
+    background: rgba(10, 14, 22, 0.55); color: #c6cfdc;
+    -webkit-backdrop-filter: blur(8px); backdrop-filter: blur(8px);
+    border: 1px solid rgba(255, 255, 255, 0.10); border-radius: 999px;
+    font: 12px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; letter-spacing: 0.02em; cursor: pointer;
+  }
+  .btn:hover { background: rgba(255, 255, 255, 0.12); }
+  .btn:focus-visible { outline: 2px solid rgba(169, 203, 255, 0.6); outline-offset: 2px; }
+  .tool { padding: 0 12px 0 9px; opacity: 0.6; transition: opacity 0.3s ease; }
+  .tool:hover, .tool:focus-visible, .tool.on { opacity: 1; }
+  .tool.on { color: #a9cbff; border-color: rgba(169, 203, 255, 0.4); }
+  .tool svg { width: 14px; height: 14px; }
+
+  /* --- place names --- */
+  #labels { position: fixed; inset: 0; pointer-events: none; overflow: hidden; }
+  #labels[hidden], #poiCard[hidden], #poiGo[hidden], #liveCredit[hidden] { display: none; }
+  .lb, .mk { position: absolute; left: 0; top: 0; pointer-events: auto; cursor: pointer; visibility: hidden; }
+  .lb {
+    white-space: nowrap; font: 11px/14px system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    color: rgba(240, 244, 250, 0.9);
+    text-shadow: 0 0 3px #000, 0 0 6px rgba(0, 0, 0, 0.85), 0 1px 2px #000;
+  }
+  .lb.continent { font-size: 13px; letter-spacing: 0.3em; text-transform: uppercase; color: rgba(240, 244, 250, 0.8); }
+  .lb.area { font-size: 10px; letter-spacing: 0.16em; text-transform: uppercase; color: rgba(214, 228, 250, 0.72); }
+  .lb.feature { font-style: italic; color: rgba(236, 240, 246, 0.8); }
+  .lb.site { color: #f3d9a4; }
+  .lb:hover, .lb.sel { color: #fff; }
+  .lb.site:hover, .lb.site.sel { color: #ffe9bd; }
+  .mk { width: 16px; height: 16px; margin: -8px 0 0 -8px; }
+  .mk::before {
+    content: ''; position: absolute; left: 5px; top: 5px; width: 6px; height: 6px; box-sizing: border-box;
+    border: 1.2px solid rgba(240, 244, 250, 0.9); border-radius: 50%; box-shadow: 0 0 2px #000;
+  }
+  .mk.city::before { background: rgba(240, 244, 250, 0.9); }
+  .mk.peak::before {
+    left: 4px; top: 4px; width: 0; height: 0; border-radius: 0; box-shadow: none;
+    border: 4px solid transparent; border-top: 0; border-bottom: 7px solid rgba(240, 244, 250, 0.92);
+    filter: drop-shadow(0 0 1px #000);
+  }
+  .mk.mark::before { border-radius: 1px; transform: rotate(45deg) scale(0.9); }
+  .mk.site::before { border: 0; background: #f3d9a4; border-radius: 1px; transform: rotate(45deg) scale(0.9); }
+  .mk.sel::after {
+    content: ''; position: absolute; inset: 0; border-radius: 50%;
+    border: 1.5px solid rgba(169, 203, 255, 0.95); animation: pulse 1.6s ease-out infinite;
+  }
+  @keyframes pulse { from { transform: scale(0.5); opacity: 1; } to { transform: scale(1.8); opacity: 0; } }
+  #poiCard {
+    position: fixed; right: 0.6rem; top: calc(max(0.6rem, env(safe-area-inset-top)) + 40px);
+    width: min(300px, calc(100vw - 1.2rem)); box-sizing: border-box; padding: 12px 14px 12px;
+    background: rgba(10, 14, 22, 0.72);
+    -webkit-backdrop-filter: blur(12px); backdrop-filter: blur(12px);
+    border: 1px solid rgba(255, 255, 255, 0.08); border-radius: 14px;
+    color: #e4e9f0; font: 13px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  #poiKind { color: #93a0b3; font-size: 11px; letter-spacing: 0.06em; text-transform: uppercase; padding-right: 26px; }
+  #poiName { margin: 2px 0 2px; font-size: 17px; font-weight: 500; }
+  #poiFacts { color: #b3bdcb; font-size: 12px; font-variant-numeric: tabular-nums; }
+  #poiText { margin: 8px 0 10px; color: #d3dae4; }
+  #poiClose {
+    position: absolute; top: 6px; right: 6px; width: 26px; height: 26px; min-width: 0; padding: 0;
+    background: none; border: 0; color: #8692a3; -webkit-backdrop-filter: none; backdrop-filter: none;
+  }
+  #poiClose:hover { color: #e4e9f0; background: rgba(255, 255, 255, 0.08); }
+  #poiClose svg { width: 10px; height: 10px; }
+
+  /* --- time of day (whole Earth view) --- */
+  #timebar {
+    position: fixed; left: 50%; transform: translateX(-50%);
+    bottom: calc(max(0.4rem, env(safe-area-inset-bottom)) + 40px);
+    width: min(560px, calc(100vw - 1.2rem)); box-sizing: border-box; padding: 8px 10px 7px;
+    background: rgba(10, 14, 22, 0.6);
+    -webkit-backdrop-filter: blur(12px); backdrop-filter: blur(12px);
+    border: 1px solid rgba(255, 255, 255, 0.08); border-radius: 16px;
+    color: #c6cfdc; font: 12px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    font-variant-numeric: tabular-nums;
+  }
+  #timebar[hidden] { display: none; }
+  #timebar .row { display: flex; align-items: center; gap: 8px; }
+  #timebar .btn { height: 28px; min-width: 28px; padding: 0 9px; background: rgba(255, 255, 255, 0.05); }
+  #timebar .btn:hover { background: rgba(255, 255, 255, 0.12); }
+  #timebar .btn svg { width: 12px; height: 12px; }
+  #timebar .ic { padding: 0; }
+  #tDay { display: flex; align-items: center; gap: 2px; }
+  #tDate { min-width: 8.6em; text-align: center; color: #e4e9f0; }
+  #tClock { min-width: 3.2em; text-align: right; color: #e4e9f0; font-size: 15px; letter-spacing: 0.02em; }
+  #tZone { color: #8692a3; font-size: 11px; margin-left: -4px; }
+  #tNow.on { color: #a9cbff; border-color: rgba(169, 203, 255, 0.4); }
+  #tSlider { flex: 1; min-width: 60px; margin: 0; height: 28px; background: none; cursor: pointer; accent-color: #a9cbff; }
+  #tSlider::-webkit-slider-runnable-track { height: 4px; border-radius: 2px; background: var(--track); }
+  #tSlider::-moz-range-track { height: 4px; border-radius: 2px; background: var(--track); }
+  #tSlider { -webkit-appearance: none; appearance: none; }
+  #tSlider::-webkit-slider-thumb {
+    -webkit-appearance: none; width: 14px; height: 14px; margin-top: -5px; border-radius: 50%;
+    background: #f3e3b6; border: 0; box-shadow: 0 0 0 3px rgba(243, 227, 182, 0.18), 0 0 8px rgba(243, 227, 182, 0.5);
+  }
+  #tSlider::-moz-range-thumb {
+    width: 14px; height: 14px; border-radius: 50%; border: 0;
+    background: #f3e3b6; box-shadow: 0 0 0 3px rgba(243, 227, 182, 0.18), 0 0 8px rgba(243, 227, 182, 0.5);
+  }
+  #tSlider:focus-visible { outline: none; }
+  #tSlider:focus-visible::-webkit-slider-thumb { box-shadow: 0 0 0 3px rgba(169, 203, 255, 0.7); }
+  #tClouds {
+    display: block; margin: 3px auto 0; padding: 0 6px; background: none; border: 0; cursor: pointer;
+    color: #8692a3; font: inherit; font-size: 11px; text-align: center;
+  }
+  #tClouds:hover { color: #c6cfdc; }
+  #tClouds:focus-visible { outline: 2px solid rgba(169, 203, 255, 0.6); border-radius: 4px; }
+  #tClouds .dot { display: inline-block; width: 6px; height: 6px; margin-right: 5px; border-radius: 50%; background: #5d6878; vertical-align: 1px; }
+  #tClouds.live .dot { background: #7fd1a4; }
+  #tClouds.wait .dot { background: #e0c27a; animation: blink 1s ease-in-out infinite alternate; }
+  @keyframes blink { to { opacity: 0.3; } }
+  @media (max-width: 520px) {
+    canvas.globe ~ #credit #hint, canvas.globe ~ #credit br { display: none; }
+    #timebar .row { flex-wrap: wrap; justify-content: center; row-gap: 4px; }
+    #tSlider { flex-basis: 100%; order: 9; }
   }
 </style>
 </head>
 <body>
 <canvas id="gl"></canvas>
 <div id="loading">Loading Earth…</div>
-<div id="credit">Imagery: NASA Visible Earth (Blue Marble) · clouds: Solar System Scope, CC BY 4.0</div>
+<div id="labels" hidden></div>
+<div id="credit"><span id="hint"></span><br>Imagery: NASA Visible Earth (Blue Marble) · clouds: Solar System Scope, CC BY 4.0<span id="liveCredit" hidden> · real clouds: contains modified EUMETSAT data</span></div>
+<div id="tools">
+  <button class="btn tool" id="globeBtn" type="button" aria-pressed="false"><svg viewBox="0 0 14 14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.3"><circle cx="7" cy="7" r="5.6"/><ellipse cx="7" cy="7" rx="2.4" ry="5.6"/><path d="M1.6 5h10.8M1.6 9h10.8"/></svg><span id="globeTxt">Whole Earth</span></button>
+  <button class="btn tool" id="names" type="button" aria-pressed="false" title="Show place names (N)"><svg viewBox="0 0 14 14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M7 13s4.2-4.1 4.2-7.2a4.2 4.2 0 0 0-8.4 0C2.8 8.9 7 13 7 13z"/><circle cx="7" cy="5.8" r="1.5"/></svg><span>Names</span></button>
+</div>
+<div id="poiCard" role="dialog" aria-labelledby="poiName" hidden>
+  <button class="btn" id="poiClose" type="button" aria-label="Close (Esc)" title="Close (Esc)"><svg viewBox="0 0 10 10" aria-hidden="true" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M1.5 1.5l7 7M8.5 1.5l-7 7"/></svg></button>
+  <div id="poiKind"></div>
+  <h2 id="poiName"></h2>
+  <div id="poiFacts"></div>
+  <p id="poiText"></p>
+  <button class="btn" id="poiGo" type="button">Go there</button>
+</div>
+<div id="timebar" role="group" aria-label="Date and time" hidden>
+  <div class="row">
+    <div id="tDay">
+      <button class="btn ic" id="tPrev" type="button" aria-label="Previous day" title="Previous day (Shift + ←)"><svg viewBox="0 0 12 12" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M7.5 2.5L4 6l3.5 3.5"/></svg></button>
+      <span id="tDate"></span>
+      <button class="btn ic" id="tNext" type="button" aria-label="Next day" title="Next day (Shift + →)"><svg viewBox="0 0 12 12" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 2.5L8 6l-3.5 3.5"/></svg></button>
+    </div>
+    <button class="btn ic" id="tPlay" type="button" aria-label="Play" title="Let time run: one hour per second (Space)"><svg viewBox="0 0 12 12" aria-hidden="true" fill="currentColor"><path id="tPlayIcon" d="M3.5 2v8l6.5-4z"/></svg></button>
+    <input type="range" id="tSlider" min="0" max="1440" step="5" aria-label="Time of day">
+    <span id="tClock"></span><span id="tZone"></span>
+    <button class="btn" id="tNow" type="button" title="Back to the present moment">Now</button>
+  </div>
+  <button id="tClouds" type="button"><span class="dot"></span><span id="tCloudsTxt"></span></button>
+</div>
 <div id="msg" hidden>Your browser does not support WebGL2,<br>which is required to display the Earth.</div>
 
 <script>
@@ -41,6 +194,10 @@
 //   ?tex=4k      lighter textures
 //   ?t=120       start 120 s further into the rotation
 //   ?grain=0     no photographic grain (?grain=2: twice as strong)
+//   ?view=globe  start with the whole Earth (G switches between the two views)
+//   ?time=2024-06-21T12:00Z   the globe at that date and time (instead of now)
+//   ?clouds=photo  archive photo of the clouds instead of the real clouds (whole Earth view)
+//   ?labels=1    start with the place names shown (?labels=0: hidden; remembered otherwise)
 // ---------------------------------------------------------------------------
 const params = new URLSearchParams(location.search);
 const forcedQ = parseFloat(params.get('q'));
@@ -134,6 +291,7 @@ uniform highp sampler3D uDetail;  // fine cloud detail
 uniform mat3 uRot;                 // world frame -> Earth frame
 uniform vec3 uCamPos, uCamRight, uCamUp, uCamFwd, uSun;
 uniform float uTanF, uAspect, uTime, uFade, uTexel, uExposure;
+uniform float uLights;              // procedural city lights (off on the globe: they are not real cities)
 uniform vec2 uRes;
 ${NOISE_GLSL}
 
@@ -458,7 +616,7 @@ vec3 shadeSurface(vec3 ro, vec3 rd, float t, vec2 uv) {
   float ampC = 1.0 - smoothstep(0.4 / 700.0, 1.5 / 700.0, fp);
   float town = smoothstep(0.62, 0.92, vnoise(n * 700.0 + 3.7) * 0.7 + vnoise(n * 2100.0 + 9.2) * 0.3);
   float lights = pop * (0.10 + 1.6 * town * ampC);
-  col += vec3(1.0, 0.60, 0.26) * lights * 0.9 * night * (1.0 - 0.75 * ca);
+  col += vec3(1.0, 0.60, 0.26) * lights * 0.9 * night * (1.0 - 0.75 * ca) * uLights;
   return col;
 }
 
@@ -535,6 +693,38 @@ void main() {
   fragColor = vec4(max(col + n * amp, 0.0), 1.0);
 }`;
 
+// Real clouds (whole Earth view): the cloud map the scene samples, rebuilt from EUMETSAT's
+// infrared images (see "Real clouds" below). Infrared measures temperature: a cloud is a spot
+// colder than the clear ground or sea around it. uBase is that clear-sky level (the warmest
+// values nearby, computed in JS); the gap to it becomes opacity. Two images, 3 hours apart,
+// are blended for the times in between, and the photo map fills what the satellites don't see
+// (the poles). The output is in the photo map's units (inverse of cloudRemap in the scene).
+const CLOUDMIX_FS = `#version 300 es
+precision highp float;
+in vec2 vUv;
+out vec4 fragColor;
+uniform sampler2D uStatic, uWater, uRawA, uBaseA, uRawB, uBaseB;
+uniform float uMix, uLive, uStaticLod;
+float cloudRemap(float v) { return clamp(pow(max(v - 0.02, 0.0), 1.7) * 1.55, 0.0, 1.0); }
+float liveAt(sampler2D raw, sampler2D base, vec2 uv, float photo, float gap) {
+  float v = textureLod(raw, uv, 0.6).r;       // (slightly softened: JPEG noise)
+  // no data (black): near the poles, and sometimes a missing strip
+  float vm = textureLod(raw, uv, 3.0).r;
+  float valid = smoothstep(0.07, 0.12, v) * smoothstep(0.09, 0.15, vm);
+  float d = max(v - textureLod(base, uv, 0.0).r - gap, 0.0);
+  return mix(photo, 1.0 - exp(-d * 11.0), valid);
+}
+void main() {
+  float photo = cloudRemap(textureLod(uStatic, vUv, uStaticLod).r);
+  // the sea's temperature is even; land's varies a lot more (relief, deserts warming up in
+  // the morning, snow): over land, only a larger gap counts as a cloud
+  float gap = mix(0.05, 0.008, textureLod(uWater, vUv, 2.0).r);
+  float c = liveAt(uRawA, uBaseA, vUv, photo, gap);
+  if (uMix > 0.0) c = mix(c, liveAt(uRawB, uBaseB, vUv, photo, gap), uMix);
+  c = mix(photo, c, uLive);
+  fragColor = vec4(0.02 + pow(c / 1.55, 1.0 / 1.7), 0.0, 0.0, 1.0);
+}`;
+
 function compile(type, src) {
   const s = gl.createShader(type);
   gl.shaderSource(s, src);
@@ -558,11 +748,12 @@ function program(fs) {
   return { p, u };
 }
 
-let progScene, progDetail, progPost;
+let progScene, progDetail, progPost, progMix;
 try {
   progDetail = program(DETAIL_FS);
   progScene = program(SCENE_FS);
   progPost = program(POST_FS);
+  progMix = program(CLOUDMIX_FS);
 } catch (e) {
   console.error(e);
   document.getElementById('msg').hidden = false;
@@ -783,11 +974,965 @@ function updateCamera(t) {
   Object.assign(cam, k, { tanF, aspect });
 }
 
-function earthRotation(t) {
-  const theta = THETA0 + 2 * Math.PI * SPEED * t / ROT_PERIOD;
+// extra rotation, eased, to bring a chosen place under the camera ("Go there")
+const spin = { off: 0, goal: 0 };
+function earthRotation(t, extra = spin.off) {
+  const theta = THETA0 + 2 * Math.PI * SPEED * t / ROT_PERIOD + extra;
   // world -> Earth: undo the spin, then the tilt
   return m3.mul(m3.T(TILT), m3.axis(AXIS, -theta));
 }
+
+// ---------------------------------------------------------------------------
+// Whole Earth (G, button or ?view=globe): the globe seen from the distance of geostationary
+// orbit, lit as it is right now, or at the time chosen in the time bar. Drag to turn it,
+// wheel / pinch to zoom. Here the scene is set in the Earth's own frame: no rotation, the
+// camera and the Sun move around it.
+// ---------------------------------------------------------------------------
+const DEG = Math.PI / 180;
+const IDENT = [1, 0, 0, 0, 1, 0, 0, 0, 1];
+const GLOBE_D = 6.6;                  // camera distance (Earth radii)
+const GLOBE_EXPOSURE = 0.62;
+// direction of a place in the Earth frame (that of the maps: lon 0 at +x, east towards -z)
+function earthPoint(lat, lon) {
+  const la = lat * DEG, lo = lon * DEG;
+  return [Math.cos(la) * Math.cos(lo), Math.sin(la), -Math.cos(la) * Math.sin(lo)];
+}
+// point on the Earth where the Sun is overhead (low-precision solar ephemeris, ~0.01°)
+function subsolar(ms) {
+  const d = ms / 86400000 - 10957.5;                 // days since J2000.0
+  const g = (357.529 + 0.98560028 * d) * DEG;        // mean anomaly
+  const q = 280.459 + 0.98564736 * d;                // mean longitude
+  const L = (q + 1.915 * Math.sin(g) + 0.020 * Math.sin(2 * g)) * DEG;
+  const e = (23.439 - 0.00000036 * d) * DEG;         // obliquity of the ecliptic
+  const ra = Math.atan2(Math.cos(e) * Math.sin(L), Math.cos(L));
+  const dec = Math.asin(Math.sin(e) * Math.sin(L));
+  const gmst = 18.697374558 + 24.06570982441908 * d; // sidereal time at Greenwich (hours)
+  const lon = ((ra / DEG - gmst * 15) % 360 + 540) % 360 - 180;
+  return { lat: dec / DEG, lon };
+}
+const angDiff = (a, b) => Math.atan2(Math.sin(a - b), Math.cos(a - b));
+// time shown on the globe: now (live), or a time chosen with the time bar (?time=2026-06-21T12:00Z)
+const sim = { live: true, t: 0, playing: false };
+const PLAY_RATE = 3600;             // when playing: one hour per second
+{
+  const t0 = Date.parse(params.get('time') || '');
+  if (Number.isFinite(t0)) { sim.live = false; sim.t = t0; }
+}
+const simTime = () => sim.live ? Date.now() : sim.t;
+const globe = { yaw: 0, pitch: 0.35, zoom: 1, zoomS: 1, vyaw: 0, vpitch: 0, goal: null, init: false };
+function updateGlobeCamera(dt) {
+  if (!globe.init) {
+    // first time: the day side, the Sun a little to the right of center
+    globe.init = true;
+    globe.yaw = (subsolar(simTime()).lon - 25) * DEG;
+  }
+  if (globe.goal) {
+    const g = globe.goal, k = 1 - Math.exp(-dt * 4);
+    const dy = angDiff(g.yaw, globe.yaw), dp = g.pitch - globe.pitch;
+    globe.yaw += dy * k; globe.pitch += dp * k;
+    globe.zoom += (g.zoom - globe.zoom) * k;
+    if (Math.abs(dy) + Math.abs(dp) < 1e-4 && Math.abs(g.zoom - globe.zoom) < 1e-3) {
+      globe.yaw = g.yaw; globe.pitch = g.pitch; globe.zoom = g.zoom; globe.goal = null;
+    }
+  } else if (!dragging) {
+    globe.yaw += globe.vyaw * dt;
+    globe.pitch += globe.vpitch * dt;
+    const k = Math.exp(-dt * 3);
+    globe.vyaw *= k; globe.vpitch *= k;
+  }
+  globe.yaw = angDiff(globe.yaw, 0);
+  globe.pitch = Math.max(-1.45, Math.min(1.45, globe.pitch));
+  globe.zoomS += (globe.zoom - globe.zoomS) * (1 - Math.exp(-dt * 8));
+  const pos = v3.mul(earthPoint(globe.pitch / DEG, globe.yaw / DEG), GLOBE_D);
+  const fwd = v3.norm(v3.mul(pos, -1));
+  const right = v3.norm(v3.cross(fwd, [0, 1, 0]));
+  const up = v3.cross(right, fwd);
+  const aspect = cssW / cssH;
+  const radiusPx = Math.min(0.42 * cssH, 0.45 * cssW);
+  const tanF = Math.tan(Math.asin(1 / GLOBE_D)) * (cssH / 2) / radiusPx / globe.zoomS;
+  const s = subsolar(simTime());
+  Object.assign(cam, { pos, fwd, right, up, aspect, tanF, sun: earthPoint(s.lat, s.lon) });
+}
+
+// switching views: fade out, switch, fade in
+let mode = params.get('view') === 'globe' ? 'globe' : 'orbit';
+let pendingMode = null, switchAt = -1;
+const ui = {
+  globeBtn: document.getElementById('globeBtn'),
+  globeTxt: document.getElementById('globeTxt'),
+  hint: document.getElementById('hint'),
+  timebar: document.getElementById('timebar')
+};
+function setMode(m) {
+  if (m === (pendingMode || mode)) return;
+  pendingMode = m;
+  switchAt = performance.now();
+}
+function modeChanged() {
+  const g = mode === 'globe';
+  canvas.classList.toggle('globe', g);
+  ui.globeBtn.classList.toggle('on', g);
+  ui.globeBtn.setAttribute('aria-pressed', g);
+  ui.globeTxt.textContent = g ? 'Orbit view' : 'Whole Earth';
+  ui.globeBtn.title = g ? 'Back to the view from orbit (G)' : 'See the whole Earth (G)';
+  ui.timebar.hidden = !g;
+  if (!g) sim.playing = false;
+  ui.hint.textContent = g
+    ? 'Drag to turn · scroll or pinch to zoom · Space: let time run · ← →: one hour · G: orbit view · N: place names'
+    : 'G: whole Earth · N: place names · double-click: full screen';
+}
+// fade factor of the scene during a switch
+function modeFade(now) {
+  if (pendingMode) {
+    const k = (now - switchAt) / 300;
+    if (k < 1) return 1 - k * k;
+    mode = pendingMode; pendingMode = null; switchAt = now;
+    modeChanged();
+    return 0;
+  }
+  if (switchAt < 0) return 1;
+  const k = Math.min(1, (now - switchAt) / 450);
+  return k * k * (3 - 2 * k);
+}
+ui.globeBtn.addEventListener('click', () => setMode(mode === 'globe' ? 'orbit' : 'globe'));
+modeChanged();
+
+// drag / pinch / wheel, in the globe view; a tap on a place name selects it (both views)
+const pointers = new Map();
+let dragging = false, pinch0 = 0, zoom0 = 1, lastMove = 0, tap = null;
+function pointerDown(e) {
+  if (e.button > 0) return;
+  const i = e.target.dataset ? e.target.dataset.place : undefined;
+  tap = { id: e.pointerId, place: i !== undefined ? PLACES[+i] : null, x: e.clientX, y: e.clientY };
+  if (mode !== 'globe' || pendingMode) return;
+  canvas.setPointerCapture(e.pointerId);
+  pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  dragging = true;
+  globe.goal = null;
+  globe.vyaw = globe.vpitch = 0;
+  canvas.classList.add('drag');
+  if (pointers.size === 2) {
+    tap = null;
+    const [a, b] = [...pointers.values()];
+    pinch0 = Math.hypot(a.x - b.x, a.y - b.y); zoom0 = globe.zoom;
+  }
+}
+canvas.addEventListener('pointerdown', pointerDown);
+window.addEventListener('pointermove', e => {
+  if (tap && tap.id === e.pointerId && Math.hypot(e.clientX - tap.x, e.clientY - tap.y) > 6) tap = null;
+  const p = pointers.get(e.pointerId);
+  if (!p) return;
+  const dx = e.clientX - p.x, dy = e.clientY - p.y;
+  p.x = e.clientX; p.y = e.clientY;
+  if (pointers.size === 1) {
+    const k = Math.PI / (0.84 * Math.min(cssW, cssH) * 1.6) / globe.zoomS;
+    globe.yaw -= dx * k;
+    globe.pitch += dy * k;
+    const now = performance.now(), dts = Math.max(8, now - lastMove) / 1000;
+    lastMove = now;
+    globe.vyaw = -dx * k / dts * 0.5 + globe.vyaw * 0.5;
+    globe.vpitch = dy * k / dts * 0.5 + globe.vpitch * 0.5;
+  } else if (pointers.size === 2 && pinch0 > 0) {
+    const [a, b] = [...pointers.values()];
+    setZoom(zoom0 * Math.hypot(a.x - b.x, a.y - b.y) / pinch0);
+  }
+}, { passive: true });
+function endPointer(e) {
+  if (tap && tap.id === e.pointerId && e.type === 'pointerup' && tap.place) select(tap.place === selected ? null : tap.place);
+  if (tap && tap.id === e.pointerId) tap = null;
+  if (!pointers.has(e.pointerId)) return;
+  pointers.delete(e.pointerId);
+  if (pointers.size === 0) {
+    dragging = false;
+    canvas.classList.remove('drag');
+    if (performance.now() - lastMove > 80) globe.vyaw = globe.vpitch = 0;
+  }
+  pinch0 = 0;
+}
+window.addEventListener('pointerup', endPointer);
+window.addEventListener('pointercancel', endPointer);
+function setZoom(z) { globe.zoom = Math.max(1, Math.min(6, z)); globe.goal = null; }
+function onWheel(e) {
+  if (mode !== 'globe') return;
+  e.preventDefault();
+  setZoom(globe.zoom * Math.exp(-e.deltaY * (e.deltaMode === 1 ? 0.05 : 0.0015)));
+}
+canvas.addEventListener('wheel', onWheel, { passive: false });
+
+// ---------------------------------------------------------------------------
+// Place names (button, N key or ?labels=1); a tap on a name opens a card about it.
+//   lat / lon: degrees (north / east positive); r: 1 named at once on the globe, 2 from
+//   zoom ×1.6, 3 from zoom ×2.6 (all of them in the orbit view, which is much closer); names
+//   that would overlap a more important one are left out; f: key figure.
+// The orbit view only ever shows latitudes ~17–38° N: the places there are named as they
+// pass under the camera.
+// ---------------------------------------------------------------------------
+const KIND = {
+  //           card label         style
+  continent: ['Continent',       'continent'],
+  ocean:     ['Ocean',           'area'],
+  sea:       ['Sea',             'area'],
+  lake:      ['Lake',            'area'],
+  desert:    ['Desert',          'area'],
+  forest:    ['Rainforest',      'area'],
+  region:    ['Region',          'area'],
+  island:    ['Island',          'feature'],
+  islands:   ['Islands',         'feature'],
+  range:     ['Mountain range',  'feature'],
+  river:     ['River',           'feature'],
+  reef:      ['Coral reef',      'feature'],
+  peak:      ['Summit',          'peak'],
+  volcano:   ['Volcano',         'peak'],
+  city:      ['City',            'city'],
+  space:     ['Launch site',     'site'],
+  mission:   ['Space center',    'site'],
+  landmark:  ['Landmark',        'mark'],
+  canal:     ['Canal',           'mark'],
+  dam:       ['Dam',             'mark'],
+  deep:      ['Ocean deep',      'mark'],
+  point:     ['Geographic point','mark']
+};
+const PACIFIC = 'The largest and deepest ocean, about 165 million km²: more than all the land together. Its deepest point, the Challenger Deep in the Mariana Trench, lies about 10,900 m down.';
+const ATLANTIC = 'It widens by a few centimetres a year along the Mid-Atlantic Ridge, the volcanic seam that runs down its middle and surfaces in Iceland.';
+const PLACES = [
+  // --- continents ---
+  { n: 'Africa', k: 'continent', lat: 8, lon: 20, r: 1, f: 'about 30 million km²',
+    t: 'The second-largest continent, straddling the equator from the Mediterranean to the Cape of Good Hope. Our species evolved here: the oldest known fossils of Homo sapiens, about 300,000 years old, come from Jebel Irhoud in Morocco.' },
+  { n: 'Europe', k: 'continent', lat: 50, lon: 14, r: 1, f: 'about 10 million km²',
+    t: 'A western peninsula of Eurasia, separated from Asia by convention along the Ural Mountains and the Caucasus.' },
+  { n: 'Asia', k: 'continent', lat: 45, lon: 90, r: 1, f: 'about 44.6 million km²',
+    t: 'The largest continent, with 30% of the land and about 60% of humanity. It holds both the highest point on Earth, Mount Everest, and the lowest dry land, the shores of the Dead Sea.' },
+  { n: 'North America', k: 'continent', lat: 45, lon: -100, r: 1, f: 'about 24.7 million km²',
+    t: 'From the Arctic islands of Canada to Panama. Greenland, though politically tied to Denmark, belongs to it geologically.' },
+  { n: 'South America', k: 'continent', lat: -12, lon: -58, r: 1, f: 'about 17.8 million km²',
+    t: 'The Andes, the longest mountain range on land, run along its whole western edge, and the Amazon basin covers about 40% of it.' },
+  { n: 'Australia', k: 'continent', lat: -25, lon: 134, r: 1, f: 'about 7.7 million km²',
+    t: 'The smallest continent, the flattest, and — Antarctica aside — the driest inhabited one. It has been isolated for about 35 million years, hence its marsupials.' },
+  { n: 'Antarctica', k: 'continent', lat: -80, lon: 30, r: 1, f: 'about 14 million km²',
+    t: 'Almost entirely under an ice sheet nearly 2 km thick on average, which holds about 70% of the world’s fresh water. The Vostok station recorded −89.2 °C there in 1983.' },
+  // --- oceans ---
+  { n: 'Pacific Ocean', k: 'ocean', lat: 25, lon: 168, r: 1, t: PACIFIC },
+  { n: 'Pacific Ocean', k: 'ocean', lat: -22, lon: -125, r: 1, t: PACIFIC },
+  { n: 'Atlantic Ocean', k: 'ocean', lat: 25, lon: -42, r: 1, f: 'about 106 million km²', t: ATLANTIC },
+  { n: 'Atlantic Ocean', k: 'ocean', lat: -20, lon: -15, r: 1, f: 'about 106 million km²', t: ATLANTIC },
+  { n: 'Indian Ocean', k: 'ocean', lat: -15, lon: 75, r: 1, f: 'about 70 million km²',
+    t: 'The warmest ocean. Its monsoon winds reverse with the seasons and bring the summer rains on which South Asia depends.' },
+  { n: 'Southern Ocean', k: 'ocean', lat: -58, lon: 100, r: 1,
+    t: 'Around Antarctica. The Antarctic Circumpolar Current, the strongest current in the oceans, flows east all around the globe there, with no land to stop it.' },
+  { n: 'Arctic Ocean', k: 'ocean', lat: 85, lon: 90, r: 1, f: 'about 14 million km²',
+    t: 'The smallest and shallowest ocean, largely covered by sea ice, whose late-summer extent has shrunk by about 40% since satellite records began in 1979.' },
+  // --- seas and lakes ---
+  { n: 'Mediterranean Sea', k: 'sea', lat: 35, lon: 18, r: 2,
+    t: 'Almost enclosed, it is linked to the Atlantic only by the 14 km-wide Strait of Gibraltar. About 6 million years ago, when that link closed, it nearly dried out.' },
+  { n: 'Caribbean Sea', k: 'sea', lat: 15, lon: -75, r: 2,
+    t: 'A warm sea between the Antilles and Central America. Its deepest point, in the Cayman Trough, lies about 7,700 m down.' },
+  { n: 'Gulf of Mexico', k: 'sea', lat: 25, lon: -90, r: 2,
+    t: 'Its warm waters flow out through the Straits of Florida into the Gulf Stream, and feed many Atlantic hurricanes.' },
+  { n: 'Red Sea', k: 'sea', lat: 21, lon: 38, r: 2,
+    t: 'An ocean in the making: the Arabian plate is pulling away from Africa and widening it by about 1 cm a year. One of the saltiest seas, lined with coral reefs.' },
+  { n: 'Persian Gulf', k: 'sea', lat: 26.8, lon: 51.5, r: 2,
+    t: 'A shallow sea, about 50 m deep on average, ringed by some of the largest oil and gas fields in the world. Its only outlet is the Strait of Hormuz.' },
+  { n: 'Arabian Sea', k: 'sea', lat: 16, lon: 64, r: 2,
+    t: 'The northwestern arm of the Indian Ocean, between Arabia and India; the summer monsoon gathers its moisture here.' },
+  { n: 'Bay of Bengal', k: 'sea', lat: 15, lon: 88, r: 2,
+    t: 'The largest bay in the world. The Ganges and the Brahmaputra pour into it through the largest delta on Earth.' },
+  { n: 'South China Sea', k: 'sea', lat: 13, lon: 114, r: 2,
+    t: 'One of the busiest shipping routes in the world, dotted with reefs and small islands claimed by several countries.' },
+  { n: 'Sea of Japan', k: 'sea', lat: 40, lon: 135, r: 2,
+    t: 'Nearly enclosed between Japan, Korea and Russia, and linked to the ocean only by shallow straits.' },
+  { n: 'Black Sea', k: 'sea', lat: 43.4, lon: 34.5, r: 2,
+    t: 'Below about 150–200 m its waters hold no oxygen, which has preserved shipwrecks more than 2,000 years old.' },
+  { n: 'Caspian Sea', k: 'lake', lat: 42, lon: 51, r: 2, f: 'about 370,000 km²',
+    t: 'The largest lake on Earth: salty, with no outlet to the ocean, and its surface about 28 m below sea level.' },
+  { n: 'Hudson Bay', k: 'sea', lat: 60, lon: -85, r: 2,
+    t: 'A vast inland sea in Canada, frozen for much of the year. The land around it is still rising, slowly rebounding since the ice sheets of the last ice age melted.' },
+  { n: 'Sargasso Sea', k: 'sea', lat: 28, lon: -58, r: 3,
+    t: 'The only sea with no coastline: it is bounded by ocean currents. It is named after its floating sargassum seaweed, and European and American eels cross the Atlantic to spawn there.' },
+  // --- deserts, forests, regions ---
+  { n: 'Sahara', k: 'desert', lat: 23, lon: 8, r: 2, f: 'about 9 million km²',
+    t: 'The largest hot desert, almost as large as the United States. Between about 11,000 and 5,000 years ago it was green, with lakes and grasslands.' },
+  { n: 'Rub’ al Khali', en: 'Empty Quarter', k: 'desert', lat: 20, lon: 50, r: 3, f: 'about 650,000 km²',
+    t: 'The largest continuous sand desert in the world, in the south of the Arabian Peninsula, with dunes up to 250 m high.' },
+  { n: 'Gobi', k: 'desert', lat: 43, lon: 105, r: 2,
+    t: 'A cold desert of rock and steppe more than sand. Expeditions in the 1920s found the first nests of dinosaur eggs known to science there.' },
+  { n: 'Atacama', k: 'desert', lat: -24, lon: -69.5, r: 2,
+    t: 'The driest desert outside the poles: some of its weather stations have never recorded rain. Its high, dry skies host great observatories such as ALMA.' },
+  { n: 'Amazon rainforest', k: 'forest', lat: -4, lon: -63, r: 2, f: 'about 5.5 million km²',
+    t: 'The largest tropical rainforest, home to roughly one in ten known species, and a key part of the world’s carbon and water cycles.' },
+  { n: 'Congo rainforest', k: 'forest', lat: -1, lon: 22, r: 3,
+    t: 'The second-largest tropical rainforest, home to forest elephants, gorillas and bonobos.' },
+  { n: 'Siberia', k: 'region', lat: 62, lon: 100, r: 2, f: 'about 13 million km²',
+    t: 'Northern Asia, from the Urals to the Pacific: taiga and permafrost. Oymyakon, one of the coldest inhabited places, recorded −67.7 °C in 1933.' },
+  { n: 'Tibetan Plateau', k: 'region', lat: 33, lon: 88, r: 2,
+    t: 'The “roof of the world”: the largest and highest plateau, averaging over 4,500 m, raised by the collision of India with Asia. Its glaciers feed the great rivers of Asia.' },
+  // --- islands, ranges, rivers, reefs ---
+  { n: 'Greenland', k: 'island', lat: 73, lon: -40, r: 1, f: 'about 2.2 million km²',
+    t: 'The largest island. About 80% of it lies under an ice sheet up to 3 km thick; melting all of it would raise the sea level by about 7 m.' },
+  { n: 'Madagascar', k: 'island', lat: -19, lon: 46.5, r: 2,
+    t: 'The fourth-largest island, cut off from India about 88 million years ago. Most of its plants and animals, like its lemurs, live nowhere else.' },
+  { n: 'Iceland', k: 'island', lat: 65, lon: -18.5, r: 2,
+    t: 'Sitting on the Mid-Atlantic Ridge above a hotspot, it is a land of volcanoes, geysers and glaciers, split down the middle by the spreading plates.' },
+  { n: 'Hawaiian Islands', k: 'islands', lat: 20.8, lon: -157, r: 3,
+    t: 'The most isolated archipelago, built by a hotspot: the Pacific plate drifts over it, so the islands get older towards the northwest.' },
+  { n: 'Canary Islands', k: 'islands', lat: 28.3, lon: -16, r: 3,
+    t: 'Volcanic islands off the coast of Morocco; their high, clear skies host major observatories on La Palma and Tenerife.' },
+  { n: 'Himalayas', k: 'range', lat: 28.5, lon: 84, r: 2,
+    t: 'The highest mountains on Earth, with ten of the fourteen peaks above 8,000 m. They were raised by India pushing into Asia, which it still does by a few centimetres a year.' },
+  { n: 'Andes', k: 'range', lat: -20, lon: -68, r: 2, f: 'about 7,000 km long',
+    t: 'The longest mountain range on land, along the whole west of South America. Aconcagua, 6,961 m, is the highest summit outside Asia.' },
+  { n: 'Rocky Mountains', k: 'range', lat: 43, lon: -110, r: 2, f: 'about 4,800 km long',
+    t: 'From British Columbia to New Mexico, they divide the rivers flowing to the Pacific from those flowing to the Atlantic and the Arctic.' },
+  { n: 'Alps', k: 'range', lat: 46.4, lon: 9.5, r: 3,
+    t: 'The highest range entirely in Europe, raised by Africa pushing into Europe. Mont Blanc reaches about 4,806 m.' },
+  { n: 'Ural Mountains', k: 'range', lat: 60, lon: 59.5, r: 3, f: 'about 2,500 km long',
+    t: 'Old, worn-down mountains running north–south across Russia: the conventional boundary between Europe and Asia.' },
+  { n: 'Atlas Mountains', k: 'range', lat: 31.5, lon: -6.5, r: 3,
+    t: 'They separate the Mediterranean coast of North Africa from the Sahara; Toubkal, in the High Atlas, reaches 4,167 m.' },
+  { n: 'Nile', k: 'river', lat: 24.5, lon: 32.9, r: 2, f: 'about 6,650 km long',
+    t: 'Traditionally the longest river. Across the desert its valley is a thin green thread, where almost all of Egypt’s people live.' },
+  { n: 'Amazon', k: 'river', lat: -3, lon: -58, r: 2,
+    t: 'By far the largest river by flow: about a fifth of all the river water that reaches the oceans.' },
+  { n: 'Ganges', k: 'river', lat: 25.5, lon: 83, r: 3,
+    t: 'Sacred in Hinduism, it waters one of the most densely populated plains on Earth before joining the Brahmaputra in a vast delta.' },
+  { n: 'Yangtze', k: 'river', lat: 30.2, lon: 116.5, r: 3, f: 'about 6,300 km long',
+    t: 'The longest river in Asia; about a third of China’s population lives in its basin.' },
+  { n: 'Mississippi', k: 'river', lat: 33, lon: -91.1, r: 3,
+    t: 'With the Missouri it drains about 40% of the contiguous United States into the Gulf of Mexico.' },
+  { n: 'Great Barrier Reef', k: 'reef', lat: -18, lon: 147.5, r: 2, f: 'over 2,300 km long',
+    t: 'The largest coral reef system, built by living organisms and visible from orbit.' },
+  { n: 'Dead Sea', k: 'lake', lat: 31.5, lon: 35.5, r: 3,
+    t: 'A salt lake whose shores, about 430 m below sea level, are the lowest dry land on Earth. Its water is so salty that swimmers float.' },
+  // --- summits ---
+  { n: 'Mount Everest', k: 'peak', lat: 27.988, lon: 86.925, r: 2, f: '8,849 m',
+    t: 'The highest point above sea level, on the border of Nepal and China. First climbed by Tenzing Norgay and Edmund Hillary in 1953.' },
+  { n: 'K2', k: 'peak', lat: 35.88, lon: 76.51, r: 3, f: '8,611 m',
+    t: 'The second-highest summit, in the Karakoram, and among the hardest and deadliest to climb.' },
+  { n: 'Aconcagua', k: 'peak', lat: -32.65, lon: -70.01, r: 3, f: '6,961 m',
+    t: 'The highest summit outside Asia, in the Andes of Argentina.' },
+  { n: 'Denali', k: 'peak', lat: 63.07, lon: -151.0, r: 3, f: '6,190 m',
+    t: 'The highest summit of North America, in Alaska. From base to summit it rises about 5,500 m, more than Everest does above its own plateau.' },
+  { n: 'Kilimanjaro', k: 'volcano', lat: -3.07, lon: 37.35, r: 3, f: '5,895 m',
+    t: 'The highest summit in Africa: a free-standing volcano with glaciers almost on the equator, now fast disappearing.' },
+  { n: 'Mauna Kea', k: 'volcano', lat: 19.82, lon: -155.47, r: 3, f: '4,207 m',
+    t: 'Measured from its base on the sea floor, about 10,200 m: the tallest mountain on Earth. Its summit hosts many large telescopes.' },
+  { n: 'Mount Fuji', k: 'volcano', lat: 35.36, lon: 138.73, r: 3, f: '3,776 m',
+    t: 'Japan’s highest mountain, an almost perfectly symmetrical volcano that last erupted in 1707.' },
+  { n: 'Teide', k: 'volcano', lat: 28.27, lon: -16.64, r: 3, f: '3,715 m',
+    t: 'The volcano of Tenerife and the highest point of Spain.' },
+  // --- cities ---
+  { n: 'Tokyo', k: 'city', lat: 35.68, lon: 139.69, r: 2, en: 'Japan',
+    t: 'The largest metropolitan area in the world, with about 37 million people.' },
+  { n: 'Delhi', k: 'city', lat: 28.61, lon: 77.21, r: 2, en: 'India',
+    t: 'One of the largest cities in the world. New Delhi, the capital district, was built in the 1920s and inaugurated in 1931.' },
+  { n: 'Mumbai', k: 'city', lat: 19.08, lon: 72.88, r: 3, en: 'India',
+    t: 'India’s financial capital, built on seven former islands joined by land reclamation.' },
+  { n: 'Shanghai', k: 'city', lat: 31.23, lon: 121.47, r: 2, en: 'China',
+    t: 'China’s largest city, at the mouth of the Yangtze, with the busiest container port in the world.' },
+  { n: 'Beijing', k: 'city', lat: 39.90, lon: 116.41, r: 2, en: 'China',
+    t: 'Capital of China for most of the last 800 years. The Forbidden City was the imperial palace from 1420 to 1912.' },
+  { n: 'Singapore', k: 'city', lat: 1.35, lon: 103.82, r: 3,
+    t: 'A city-state less than 150 km north of the equator, and one of the busiest ports in the world.' },
+  { n: 'Cairo', k: 'city', lat: 30.04, lon: 31.24, r: 2, en: 'Egypt',
+    t: 'One of the largest cities in Africa, on the Nile just above its delta.' },
+  { n: 'Istanbul', k: 'city', lat: 41.01, lon: 28.98, r: 2, en: 'Türkiye',
+    t: 'Built on both banks of the Bosphorus, between Europe and Asia; as Byzantium, then Constantinople, it was an imperial capital for more than 1,500 years.' },
+  { n: 'Moscow', k: 'city', lat: 55.76, lon: 37.62, r: 2, en: 'Russia',
+    t: 'Capital of Russia and its largest city. Mission control for Russian spacecraft, including the ISS crews, is near it, in Korolyov.' },
+  { n: 'Paris', k: 'city', lat: 48.86, lon: 2.35, r: 2, en: 'France',
+    t: 'Capital of France, on the Seine. The metre was defined there in the 1790s as one ten-millionth of the distance from the North Pole to the equator.' },
+  { n: 'London', k: 'city', lat: 51.51, lon: -0.13, r: 2, en: 'United Kingdom',
+    t: 'Capital of the United Kingdom. Greenwich, in its east, gives the prime meridian: longitude 0°.' },
+  { n: 'New York', k: 'city', lat: 40.71, lon: -74.01, r: 2, en: 'United States',
+    t: 'The largest city of the United States, and home to the headquarters of the United Nations.' },
+  { n: 'Los Angeles', k: 'city', lat: 34.05, lon: -118.24, r: 3, en: 'United States',
+    t: 'The second-largest city of the United States; the San Andreas Fault passes about 50 km to its northeast.' },
+  { n: 'Mexico City', k: 'city', lat: 19.43, lon: -99.13, r: 2, en: 'Mexico',
+    t: 'Built at 2,240 m on the bed of a drained lake, where the Aztec capital Tenochtitlan stood on an island.' },
+  { n: 'São Paulo', k: 'city', lat: -23.55, lon: -46.63, r: 2, en: 'Brazil',
+    t: 'The largest city of the Southern Hemisphere, just on the Tropic of Capricorn.' },
+  { n: 'Buenos Aires', k: 'city', lat: -34.60, lon: -58.38, r: 3, en: 'Argentina',
+    t: 'Capital of Argentina, on the Río de la Plata, the widest estuary in the world.' },
+  { n: 'Cape Town', k: 'city', lat: -33.92, lon: 18.42, r: 3, en: 'South Africa',
+    t: 'At the foot of Table Mountain, near the Cape of Good Hope.' },
+  { n: 'Sydney', k: 'city', lat: -33.87, lon: 151.21, r: 2, en: 'Australia',
+    t: 'Australia’s largest city, around one of the largest natural harbours in the world.' },
+  { n: 'Dubai', k: 'city', lat: 25.20, lon: 55.27, r: 3, en: 'United Arab Emirates',
+    t: 'Home to the Burj Khalifa, at 828 m the tallest building in the world since 2010.' },
+  { n: 'Honolulu', k: 'city', lat: 21.31, lon: -157.86, r: 3, en: 'United States',
+    t: 'Capital of Hawaii, on Oahu: one of the most isolated large cities in the world, about 3,800 km from California.' },
+  // --- space ---
+  { n: 'Kennedy Space Center', k: 'space', lat: 28.57, lon: -80.65, r: 2, en: 'Florida, United States',
+    t: 'Apollo 11 left for the Moon from its Launch Complex 39A on 16 July 1969, and the Space Shuttle first flew from the same pad in 1981.' },
+  { n: 'Baikonur Cosmodrome', k: 'space', lat: 45.92, lon: 63.34, r: 2, en: 'Kazakhstan',
+    t: 'Sputnik 1 (1957) and Yuri Gagarin (1961) were launched from here, and Soyuz crews still leave from it for the ISS.' },
+  { n: 'Guiana Space Centre', k: 'space', lat: 5.24, lon: -52.77, r: 3, en: 'Kourou, French Guiana',
+    t: 'Europe’s spaceport, close to the equator where the Earth’s spin gives rockets the biggest boost. The James Webb Space Telescope left from here in 2021.' },
+  { n: 'Johnson Space Center', k: 'mission', lat: 29.56, lon: -95.09, r: 3, en: 'Houston, United States',
+    t: 'Home of Mission Control, which Neil Armstrong called right after landing on the Moon: “Houston, Tranquility Base here. The Eagle has landed.”' },
+  { n: 'Starbase', k: 'space', lat: 25.99, lon: -97.15, r: 3, en: 'Boca Chica, Texas',
+    t: 'SpaceX’s test and launch site for Starship, the largest rocket ever flown.' },
+  { n: 'Wenchang', k: 'space', lat: 19.61, lon: 110.95, r: 3, en: 'Hainan, China',
+    t: 'China’s coastal launch site for its heaviest rockets: Chang’e 5 and Chang’e 6 left from here for the Moon.' },
+  { n: 'Tanegashima', k: 'space', lat: 30.40, lon: 130.97, r: 3, en: 'Japan',
+    t: 'Japan’s main launch site, on an island south of Kyushu; the SLIM lunar lander left from here in 2023.' },
+  { n: 'Satish Dhawan Space Centre', k: 'space', lat: 13.72, lon: 80.23, r: 3, en: 'Sriharikota, India',
+    t: 'India’s spaceport, from which Chandrayaan-3 left in 2023 for the first landing near the Moon’s south pole.' },
+  // --- landmarks and geographic points ---
+  { n: 'Pyramids of Giza', k: 'landmark', lat: 29.98, lon: 31.13, r: 3, en: 'Egypt',
+    t: 'Built around 2560 BC, the Great Pyramid, 146 m high, remained the tallest human-made structure for nearly 4,000 years.' },
+  { n: 'Great Wall', k: 'landmark', lat: 40.43, lon: 116.57, r: 3, en: 'China',
+    t: 'Thousands of kilometres of walls built over two millennia. Despite the legend, it cannot be seen with the naked eye from orbit: it is long, but narrow and the colour of the land.' },
+  { n: 'Eye of the Sahara', k: 'landmark', lat: 21.12, lon: -11.40, r: 3, en: 'Richat Structure, Mauritania', f: 'about 40 km across',
+    t: 'Concentric rings of rock in the desert, a landmark for astronauts. Not an impact crater: an eroded dome of layered rock.' },
+  { n: 'Grand Canyon', k: 'landmark', lat: 36.1, lon: -112.1, r: 3, en: 'Arizona, United States', f: 'up to 1.8 km deep',
+    t: 'Carved by the Colorado River, its walls expose nearly 2 billion years of the Earth’s history.' },
+  { n: 'Uluru', k: 'landmark', lat: -25.34, lon: 131.04, r: 3, en: 'Australia', f: '348 m high',
+    t: 'A sandstone monolith in the middle of Australia, sacred to its Aboriginal owners, the Anangu.' },
+  { n: 'Suez Canal', k: 'canal', lat: 30.6, lon: 32.33, r: 3, en: 'Egypt', f: '193 km long',
+    t: 'Opened in 1869, it links the Mediterranean to the Red Sea, sparing ships the voyage around Africa.' },
+  { n: 'Panama Canal', k: 'canal', lat: 9.08, lon: -79.68, r: 3, en: 'Panama', f: '82 km long',
+    t: 'Opened in 1914, it links the Atlantic to the Pacific; its locks lift ships 26 m up to Gatún Lake.' },
+  { n: 'Three Gorges Dam', k: 'dam', lat: 30.82, lon: 111.0, r: 3, en: 'Yangtze, China',
+    t: 'The largest power station in the world by installed capacity, about 22.5 GW.' },
+  { n: 'Challenger Deep', k: 'deep', lat: 11.37, lon: 142.59, r: 2, en: 'Mariana Trench', f: 'about 10,900 m deep',
+    t: 'The deepest known point of the oceans, first reached by Jacques Piccard and Don Walsh in 1960, and by James Cameron alone in 2012.' },
+  { n: 'Point Nemo', k: 'point', lat: -48.88, lon: -123.39, r: 3, en: 'Oceanic pole of inaccessibility',
+    t: 'The point of the ocean farthest from any land, about 2,700 km from the nearest coasts. Old spacecraft, the Mir station among them, were sunk around it.' },
+  { n: 'South Pole', k: 'point', lat: -90, lon: 0, r: 2, f: 'about 2,835 m above sea level',
+    t: 'First reached by Roald Amundsen’s party on 14 December 1911. The Amundsen–Scott station stands on the ice sheet there.' }
+];
+
+const lbl = {
+  layer: document.getElementById('labels'),
+  btn: document.getElementById('names'),
+  card: document.getElementById('poiCard'),
+  go: document.getElementById('poiGo'),
+  measured: false
+};
+const fmtCoord = (v, pos, neg) => `${Math.abs(v).toFixed(1)}° ${v >= 0 ? pos : neg}`;
+PLACES.forEach((p, i) => {
+  p.pos = earthPoint(p.lat, p.lon);
+  p.kind = KIND[p.k];
+  p.style = p.kind[1];
+  p.minZoom = [0, 0, 1.6, 2.6][p.r];
+  p.state = { vis: false, x: -1e4, y: -1e4, a: -1, mk: false };
+  p.el = document.createElement('div');
+  p.el.className = 'lb ' + p.style;
+  p.el.textContent = p.n;
+  p.el.dataset.place = i;
+  p.el.title = p.en ? `${p.n} (${p.en})` : p.n;
+  lbl.layer.appendChild(p.el);
+  if (['peak', 'city', 'site', 'mark'].includes(p.style)) {
+    p.mk = document.createElement('div');
+    p.mk.className = 'mk ' + p.style;
+    p.mk.dataset.place = i;
+    p.mk.title = p.el.title;
+    lbl.layer.appendChild(p.mk);
+  }
+});
+// placement order: the most important names first
+const ORDER = PLACES.slice().sort((a, b) => a.r - b.r);
+lbl.layer.addEventListener('pointerdown', pointerDown);
+lbl.layer.addEventListener('wheel', onWheel, { passive: false });
+
+function project(w) {
+  const d = v3.sub(w, cam.pos);
+  const z = v3.dot(d, cam.fwd);
+  const x = v3.dot(d, cam.right) / (z * cam.aspect * cam.tanF);
+  const y = v3.dot(d, cam.up) / (z * cam.tanF);
+  return [(x + 1) * 0.5 * cssW, (1 - y) * 0.5 * cssH];
+}
+const smooth = (a, b, x) => { const t = Math.max(0, Math.min(1, (x - a) / (b - a))); return t * t * (3 - 2 * t); };
+
+let labelsOn = false, selected = null;
+function setLabels(on) {
+  labelsOn = on;
+  lbl.btn.classList.toggle('on', on);
+  lbl.btn.setAttribute('aria-pressed', on);
+  lbl.btn.title = on ? 'Hide place names (N)' : 'Show place names (N)';
+  lbl.layer.hidden = !on;
+  if (!on) select(null);
+  try { localStorage.setItem('earth.labels', on ? 'shown' : 'hidden'); } catch (e) {}
+}
+lbl.btn.addEventListener('click', () => setLabels(!labelsOn));
+{
+  let saved = null;
+  try { saved = localStorage.getItem('earth.labels'); } catch (e) {}
+  if (params.get('labels') === '1' || (params.get('labels') !== '0' && saved === 'shown')) setLabels(true);
+}
+
+function select(p) {
+  if (selected) {
+    selected.el.classList.remove('sel');
+    if (selected.mk) selected.mk.classList.remove('sel');
+  }
+  selected = p;
+  if (!p) { lbl.card.hidden = true; return; }
+  p.el.classList.add('sel');
+  if (p.mk) p.mk.classList.add('sel');
+  document.getElementById('poiKind').textContent = p.kind[0] + (p.en ? ' · ' + p.en : '');
+  document.getElementById('poiName').textContent = p.n;
+  const where = p.lat === -90 ? '90° S' : `${fmtCoord(p.lat, 'N', 'S')}, ${fmtCoord(p.lon, 'E', 'W')}`;
+  document.getElementById('poiFacts').textContent = (p.f ? p.f + ' · ' : '') + where;
+  document.getElementById('poiText').textContent = p.t;
+  lbl.card.hidden = false;
+}
+document.getElementById('poiClose').addEventListener('click', () => select(null));
+// Go there. Globe: turn and zoom onto the place. Orbit: spin the Earth (shortest way) until
+// the place passes under the camera; if it never does (too far north or south), go to the globe.
+const GO_ZOOM = { continent: 1, area: 1.8, feature: 2.4, peak: 3.5, city: 3.5, site: 3.5, mark: 3.5 };
+let lastT = 0;
+function orbitSpinTo(p) {
+  const RT = (extra) => m3.T(earthRotation(lastT, extra));
+  const focus = [0.42 * cssW, 0.62 * cssH];
+  let best = null, bestD = Infinity;
+  for (let i = -360; i < 360; i++) {
+    const extra = spin.off + i * 0.5 * DEG;
+    const w = m3.apply(RT(extra), p.pos);
+    if (v3.dot(w, cam.pos) < 1.01) continue;
+    const [x, y] = project(w);
+    if (x < 30 || x > cssW - 30 || y < 30 || y > cssH - 30) continue;
+    const d = Math.hypot(x - focus[0], y - focus[1]);
+    if (d < bestD) { bestD = d; best = extra; }
+  }
+  if (best === null) return false;
+  spin.goal = best;
+  return true;
+}
+function globeGoTo(p, instant) {
+  const g = { yaw: p.lon * DEG, pitch: Math.max(-1.45, Math.min(1.45, p.lat * DEG)), zoom: GO_ZOOM[p.style] };
+  if (instant) { Object.assign(globe, g, { zoomS: g.zoom, goal: null, init: true }); }
+  else globe.goal = g;
+  globe.vyaw = globe.vpitch = 0;
+}
+lbl.go.addEventListener('click', () => {
+  if (!selected) return;
+  if (mode === 'globe' && !pendingMode) globeGoTo(selected, false);
+  else if (pendingMode === 'globe') globeGoTo(selected, true);
+  else if (!orbitSpinTo(selected)) { globeGoTo(selected, true); setMode('globe'); }
+});
+
+function overlaps(b, boxes) {
+  for (const o of boxes) if (b[0] < o[2] && b[2] > o[0] && b[1] < o[3] && b[3] > o[1]) return true;
+  return false;
+}
+function updateLabels(rot, fade) {
+  if (!lbl.measured) {
+    for (const p of PLACES) { p.w = p.el.offsetWidth; p.h = p.el.offsetHeight; }
+    lbl.measured = PLACES[0].w > 0;
+  }
+  const RT = m3.T(rot);                 // Earth frame -> world
+  const zoom = mode === 'globe' ? globe.zoomS : 99;
+  // 1. which places are in view, and their markers (names must not cover any marker)
+  const boxes = [];
+  for (const p of PLACES) {
+    const s = p.state;
+    const w = m3.apply(RT, p.pos);
+    p.on = false;
+    if (v3.dot(w, cam.pos) > 1.002 && (zoom >= p.minZoom || p === selected)) {
+      // fade out towards the horizon, where names would crowd together
+      const mu = v3.dot(w, v3.norm(v3.sub(cam.pos, w)));
+      [p.px, p.py] = project(w);
+      p.a = smooth(0.02, mode === 'globe' ? 0.2 : 0.12, mu) * fade;
+      p.on = p.a > 0.01 && p.px > -200 && p.px < cssW + 200 && p.py > -50 && p.py < cssH + 50;
+    }
+    if (!p.mk) continue;
+    if (p.on !== s.mk) { p.mk.style.visibility = p.on ? 'visible' : 'hidden'; s.mk = p.on; }
+    if (!p.on) continue;
+    p.mk.style.transform = `translate(${p.px.toFixed(1)}px,${p.py.toFixed(1)}px)`;
+    p.mk.style.opacity = p.a.toFixed(2);
+    boxes.push([p.px - 4, p.py - 4, p.px + 4, p.py + 4]);
+  }
+  // 2. names, most important first, each where it overlaps nothing already placed
+  const place = p => {
+    const s = p.state;
+    let vis = false, x = 0, y = 0;
+    if (p.on) {
+      let cands;
+      if (p.mk) cands = [[p.px + 8, p.py - p.h / 2], [p.px - 8 - p.w, p.py - p.h / 2]];
+      else {
+        const cx = Math.max(4, Math.min(cssW - 4 - p.w, p.px - p.w / 2)), cy = p.py - p.h / 2, k = 16;
+        cands = [[cx, cy], [cx - k, cy], [cx + k, cy], [cx, cy - k], [cx, cy + k]];
+      }
+      for (const [bx, by] of cands) {
+        const b = [bx - 3, by - 1, bx + p.w + 3, by + p.h + 1];
+        if (p !== selected && overlaps(b, boxes)) continue;
+        boxes.push(b);
+        vis = true; x = bx; y = by;
+        break;
+      }
+    }
+    if (vis !== s.vis) { p.el.style.visibility = vis ? 'visible' : 'hidden'; s.vis = vis; }
+    if (!vis) return;
+    if (Math.abs(x - s.x) > 0.05 || Math.abs(y - s.y) > 0.05) {
+      p.el.style.transform = `translate(${x.toFixed(1)}px,${y.toFixed(1)}px)`;
+      s.x = x; s.y = y;
+    }
+    if (Math.abs(p.a - s.a) > 0.01) { p.el.style.opacity = p.a.toFixed(2); s.a = p.a; }
+  };
+  if (selected) place(selected);
+  for (const p of ORDER) if (p !== selected) place(p);
+}
+
+// ---------------------------------------------------------------------------
+// Real clouds (whole Earth view): EUMETSAT's world cloud map, made from the infrared images of
+// the geostationary weather satellites all around the Earth, one image every 3 hours since
+// June 2021. It comes from EUMETSAT's public map server (WMS), which other sites may read. The
+// two images around the time shown are blended (see CLOUDMIX_FS); past the latest image (1 to
+// 2 hours old), the clouds stay as they are in it. The photo map is kept from orbit, before
+// June 2021, when the server can't be reached, and when the real clouds are turned off.
+// ---------------------------------------------------------------------------
+const WMS = 'https://view.eumetsat.int/geoserver/';
+const LIVE_LAYER = 'worldcloudmap_ir108';
+const SLOT = 3 * 3600e3;
+const LIVE_FIRST = Date.UTC(2021, 5, 6, 15);
+// 4 images of 2048 x 1024 (much faster to get than a single large one), or one on small screens
+const LIVE_W = maxTex >= 4096 && bigScreen ? 4096 : 2048;
+const LIVE_TILES = LIVE_W === 4096   // [south, west, north, east, column, row]
+  ? [[0, -180, 90, 0, 0, 0], [0, 0, 90, 180, 1, 0], [-90, -180, 0, 0, 0, 1], [-90, 0, 0, 180, 1, 1]]
+  : [[-90, -180, 90, 180, 0, 0]];
+const floorSlot = ms => Math.floor(ms / SLOT) * SLOT;
+const live = {
+  on: params.get('clouds') !== 'photo',
+  latest: null, checkedAt: -1e9,     // time of the latest image (asked to the server)
+  slots: new Map(), loading: 0,      // images, by time: { state, raw, base }
+  pair: null, shown: null, k: 0,     // images wanted, images shown, share of the real clouds
+  comp: null, compKey: '', fb: gl.createFramebuffer()
+};
+if (!params.has('clouds')) try { live.on = localStorage.getItem('earth.clouds') !== 'photo'; } catch (e) {}
+
+function checkLatest() {
+  live.checkedAt = performance.now();
+  fetch(`${WMS}mumi/${LIVE_LAYER}/ows?service=WMS&version=1.3.0&request=GetCapabilities`)
+    .then(r => r.ok ? r.text() : Promise.reject(new Error(r.status)))
+    .then(txt => {
+      // time dimension: "first/latest/PT3H"
+      const m = /\/(\d{4}-\d\d-\d\dT[\d:.]+Z)\/PT3H/.exec(txt);
+      const ms = m ? Date.parse(m[1]) : NaN;
+      if (!Number.isFinite(ms)) throw new Error('no time');
+      live.latest = floorSlot(ms);
+    })
+    .catch(() => {
+      // the images can still be asked for: the server returns the nearest one
+      if (live.latest === null) live.latest = floorSlot(Date.now() - 2 * 3600e3);
+    });
+}
+function loadCors(url, tries = 3) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = () => resolve(img);
+    img.onerror = () => tries > 1
+      ? setTimeout(() => loadCors(url, tries - 1).then(resolve, reject), 1500)   // the server has hiccups
+      : reject(new Error('Image not available: ' + url));
+    img.src = url;
+  });
+}
+function setMapParams() {
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+}
+// infrared image: dark = warm, light = cold; black where there is no data
+function rawTexture(imgs) {
+  const tex = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, tex);
+  gl.texStorage2D(gl.TEXTURE_2D, Math.log2(LIVE_W) + 1, gl.R8, LIVE_W, LIVE_W / 2);
+  gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+  imgs.forEach((img, i) => gl.texSubImage2D(gl.TEXTURE_2D, 0, LIVE_TILES[i][4] * 2048, LIVE_TILES[i][5] * 1024,
+    gl.RED, gl.UNSIGNED_BYTE, img));
+  gl.generateMipmap(gl.TEXTURE_2D);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+  setMapParams();
+  return tex;
+}
+// Clear-sky level: in winter, snowy land is as cold as low clouds, and the sea is colder at high
+// latitudes than in the tropics, so "cold" alone doesn't mean "cloud". Over regions ~25° across,
+// the warmest values (a morphological opening: minimum then maximum) are taken as the clear
+// ground or sea, then smoothed. On a small 256 x 128 grid: a few milliseconds.
+const BW = 256, BH = 128, NODATA = -1;
+const baseCtx = Object.assign(document.createElement('canvas'), { width: BW, height: BH })
+  .getContext('2d', { willReadFrequently: true });
+function slide(a, r, pick, alongX) {
+  const o = new Float32Array(a.length);
+  for (let y = 0; y < BH; y++) for (let x = 0; x < BW; x++) {
+    let v = NaN;
+    for (let d = -r; d <= r; d++) {
+      const w = alongX ? a[y * BW + (x + d + BW) % BW] : a[Math.min(BH - 1, Math.max(0, y + d)) * BW + x];
+      if (w !== NODATA) v = v !== v ? w : pick(v, w);
+    }
+    o[y * BW + x] = v !== v ? NODATA : v;
+  }
+  return o;
+}
+function baseTexture(imgs) {
+  const n = LIVE_TILES.length === 4 ? 2 : 1;
+  baseCtx.imageSmoothingQuality = 'high';
+  imgs.forEach((img, i) => baseCtx.drawImage(img, LIVE_TILES[i][4] * BW / n, LIVE_TILES[i][5] * BH / n, BW / n, BH / n));
+  const px = baseCtx.getImageData(0, 0, BW, BH).data;
+  let a = new Float32Array(BW * BH);
+  for (let i = 0; i < a.length; i++) a[i] = px[i * 4] / 255;
+  // no data, and its blurred edge (one cell more)
+  const nd = a.map(v => v < 0.12 ? 1 : 0);
+  for (let y = 0; y < BH; y++) for (let x = 0; x < BW; x++) {
+    for (let d = 0; d < 9; d++) {
+      const yy = Math.min(BH - 1, Math.max(0, y + (d / 3 | 0) - 1)), xx = (x + d % 3 - 1 + BW) % BW;
+      if (nd[yy * BW + xx]) { a[y * BW + x] = NODATA; break; }
+    }
+  }
+  const r = 9;
+  a = slide(slide(a, r, Math.min, true), r, Math.min, false);
+  a = slide(slide(a, r, Math.max, true), r, Math.max, false);
+  // fill the gaps (poles) from the nearest row with data
+  for (let x = 0; x < BW; x++) {
+    let last = NODATA;
+    for (let y = 0; y < BH; y++) { const i = y * BW + x; if (a[i] === NODATA) a[i] = last; else last = a[i]; }
+    last = NODATA;
+    for (let y = BH - 1; y >= 0; y--) { const i = y * BW + x; if (a[i] === NODATA) a[i] = last; else last = a[i]; }
+    for (let y = 0; y < BH; y++) if (a[y * BW + x] === NODATA) a[y * BW + x] = 0.3;
+  }
+  // smoothing: two box blurs
+  const box = (src, alongX) => {
+    const o = new Float32Array(src.length);
+    for (let y = 0; y < BH; y++) for (let x = 0; x < BW; x++) {
+      let s = 0;
+      for (let d = -r; d <= r; d++)
+        s += alongX ? src[y * BW + (x + d + BW) % BW] : src[Math.min(BH - 1, Math.max(0, y + d)) * BW + x];
+      o[y * BW + x] = s / (2 * r + 1);
+    }
+    return o;
+  };
+  a = box(box(box(box(a, true), false), true), false);
+  const tex = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, tex);
+  gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, BW, BH, 0, gl.RED, gl.UNSIGNED_BYTE,
+    Uint8Array.from(a, v => Math.round(Math.min(1, Math.max(0, v)) * 255)));
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+  setMapParams();
+  return tex;
+}
+function loadSlot(s) {
+  s.state = 'loading';
+  live.loading++;
+  const iso = new Date(s.ms).toISOString();
+  Promise.all(LIVE_TILES.map(([s0, w0, n0, e0]) => loadCors(`${WMS}wms?service=WMS&version=1.3.0&request=GetMap` +
+    `&layers=mumi:${LIVE_LAYER}&styles=&crs=EPSG:4326&bbox=${s0},${w0},${n0},${e0}&width=2048&height=1024` +
+    `&format=image/jpeg&time=${iso}`)))
+    .then(imgs => { s.raw = rawTexture(imgs); s.base = baseTexture(imgs); s.state = 'ready'; })
+    .catch(err => { console.warn(err.message); s.state = 'error'; s.failedAt = performance.now(); })
+    .finally(() => { live.loading--; });
+}
+function dropSlot(s) {
+  if (s.raw) gl.deleteTexture(s.raw);
+  if (s.base) gl.deleteTexture(s.base);
+  live.slots.delete(s.ms);
+}
+
+// each frame, in the globe view: which images are needed, load them, choose what to show
+function updateLive(now, dt) {
+  if (live.checkedAt < 0 || (sim.live && now - live.checkedAt > 10 * 60e3)) checkLatest();
+  const t = simTime();
+  live.pair = null;
+  const want = [];
+  if (live.on && live.latest !== null && t >= LIVE_FIRST) {
+    let a = floorSlot(t), m = (t - a) / SLOT;
+    if (a >= live.latest) { a = live.latest; m = 0; }
+    live.pair = { a, b: a + SLOT, m };
+    want.push(a);
+    if (m > 0) want.push(a + SLOT);
+    if (sim.playing && a + 2 * SLOT <= live.latest) want.push(a + 2 * SLOT);   // the next one, ahead of time
+  }
+  for (const ms of want) {
+    let s = live.slots.get(ms);
+    if (!s) live.slots.set(ms, s = { ms, state: 'idle' });
+    s.used = now;
+    if (live.loading < 2 && (s.state === 'idle' || (s.state === 'error' && now - s.failedAt > 60e3))) loadSlot(s);
+  }
+  let failed = false;
+  if (live.pair) {
+    const { a, b, m } = live.pair;
+    const A = live.slots.get(a), B = live.slots.get(b);
+    const ra = A.state === 'ready', rb = m > 0 && B.state === 'ready';
+    if (ra && rb) live.shown = { A, B, m };
+    else if (ra && (m === 0 || B.state === 'error')) live.shown = { A, B: A, m: 0 };
+    else if (rb && A.state === 'error') live.shown = { A: B, B, m: 0 };
+    failed = A.state === 'error' && (m === 0 || B.state === 'error');
+    // otherwise, until they arrive, the images already shown stay
+  }
+  const target = live.pair && live.shown && !failed ? 1 : 0;
+  live.k += (target - live.k) * (1 - Math.exp(-dt * 2.5));
+  if (target === 0 && live.k < 0.003) { live.k = 0; live.shown = null; }
+  // at most 8 images in memory: drop the least recently needed
+  if (live.slots.size > 8) {
+    const keep = new Set(live.shown ? [live.shown.A, live.shown.B] : []);
+    const old = [...live.slots.values()].filter(s => s.state !== 'loading' && !keep.has(s) && !want.includes(s.ms))
+      .sort((p, q) => p.used - q.used);
+    for (const s of old.slice(0, live.slots.size - 8)) dropSlot(s);
+  }
+}
+// the cloud map for the scene: the photo map, or the real clouds blended into it
+function liveCloudMap() {
+  if (!live.shown || live.k <= 0) return null;
+  const { A, B } = live.shown;
+  const m = Math.round(live.shown.m * 64) / 64;
+  const key = `${A.ms} ${B.ms} ${m} ${live.k.toFixed(3)}`;
+  if (key === live.compKey) return live.comp;
+  live.compKey = key;
+  if (!live.comp) {
+    live.comp = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, live.comp);
+    gl.texStorage2D(gl.TEXTURE_2D, Math.log2(LIVE_W) + 1, gl.R8, LIVE_W, LIVE_W / 2);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+    setMapParams();
+    if (aniso) gl.texParameterf(gl.TEXTURE_2D, aniso.TEXTURE_MAX_ANISOTROPY_EXT,
+      Math.min(8, gl.getParameter(aniso.MAX_TEXTURE_MAX_ANISOTROPY_EXT)));
+    gl.bindFramebuffer(gl.FRAMEBUFFER, live.fb);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, live.comp, 0);
+  }
+  gl.bindFramebuffer(gl.FRAMEBUFFER, live.fb);
+  gl.viewport(0, 0, LIVE_W, LIVE_W / 2);
+  gl.useProgram(progMix.p);
+  const U = progMix.u;
+  [[maps.cloud, U.uStatic], [maps.water, U.uWater], [A.raw, U.uRawA], [A.base, U.uBaseA], [B.raw, U.uRawB], [B.base, U.uBaseB]].forEach(([tex, loc], i) => {
+    gl.activeTexture(gl.TEXTURE0 + i);
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.uniform1i(loc, i);
+  });
+  gl.uniform1f(U.uMix, A === B ? 0 : m);
+  gl.uniform1f(U.uLive, live.k * live.k * (3 - 2 * live.k));
+  gl.uniform1f(U.uStaticLod, Math.max(0, Math.log2(TEX_W / LIVE_W)));
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+  gl.activeTexture(gl.TEXTURE0);
+  gl.bindTexture(gl.TEXTURE_2D, live.comp);
+  gl.generateMipmap(gl.TEXTURE_2D);
+  return live.comp;
+}
+
+// ---------------------------------------------------------------------------
+// Time bar (whole Earth view): date, time of day, playback, back to now; real clouds on / off.
+// The slider's track shows day and night over the day at the center of the view.
+// ---------------------------------------------------------------------------
+const tb = {
+  date: document.getElementById('tDate'), clock: document.getElementById('tClock'),
+  zone: document.getElementById('tZone'), slider: document.getElementById('tSlider'),
+  play: document.getElementById('tPlay'), playIcon: document.getElementById('tPlayIcon'),
+  now: document.getElementById('tNow'), clouds: document.getElementById('tClouds'),
+  cloudsTxt: document.getElementById('tCloudsTxt'), credit: document.getElementById('liveCredit'),
+  drag: false, last: {}, trackKey: ''
+};
+const fmtDate = new Intl.DateTimeFormat('en-GB', { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' });
+const fmtClock = new Intl.DateTimeFormat('en-GB', { hour: '2-digit', minute: '2-digit', hour12: false });
+const fmtZone = new Intl.DateTimeFormat('en-GB', { timeZoneName: 'short' });
+const fmtUTC = new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'short', year: 'numeric',
+  hour: '2-digit', minute: '2-digit', hour12: false, timeZone: 'UTC' });
+function setSimTime(ms) {
+  sim.live = false;
+  sim.t = ms;
+}
+function shiftTime(ms) {
+  // one day: same local time on the next / previous day (even across a change of summer time)
+  if (Math.abs(ms) === 864e5) {
+    const d = new Date(simTime());
+    d.setDate(d.getDate() + Math.sign(ms));
+    setSimTime(d.getTime());
+  } else setSimTime(simTime() + ms);
+}
+function setPlaying(on) {
+  if (on && sim.live) setSimTime(Date.now());
+  sim.playing = on;
+}
+function setLive(on) {
+  live.on = on;
+  try { localStorage.setItem('earth.clouds', on ? 'real' : 'photo'); } catch (e) {}
+}
+tb.slider.addEventListener('input', () => {
+  const d = new Date(simTime());
+  d.setHours(0, +tb.slider.value, 0, 0);
+  setSimTime(d.getTime());
+});
+tb.slider.addEventListener('pointerdown', () => { tb.drag = true; });
+window.addEventListener('pointerup', () => { tb.drag = false; });
+document.getElementById('tPrev').addEventListener('click', () => shiftTime(-864e5));
+document.getElementById('tNext').addEventListener('click', () => shiftTime(864e5));
+tb.play.addEventListener('click', () => setPlaying(!sim.playing));
+tb.now.addEventListener('click', () => { sim.live = true; sim.playing = false; });
+tb.clouds.addEventListener('click', () => setLive(!live.on));
+
+function setText(key, el, txt) {
+  if (tb.last[key] !== txt) { el.textContent = txt; tb.last[key] = txt; }
+}
+function updateTimebar() {
+  const t = simTime(), d = new Date(t);
+  setText('date', tb.date, fmtDate.format(d).replace(',', ''));
+  setText('clock', tb.clock, fmtClock.format(d));
+  setText('zone', tb.zone, (fmtZone.formatToParts(d).find(p => p.type === 'timeZoneName') || {}).value || '');
+  if (!tb.drag) {
+    const min = d.getHours() * 60 + d.getMinutes();
+    if (+tb.slider.value !== min) tb.slider.value = min;
+  }
+  if (tb.last.playing !== sim.playing) {
+    tb.last.playing = sim.playing;
+    tb.playIcon.setAttribute('d', sim.playing ? 'M3 2h2.2v8H3zM6.8 2H9v8H6.8z' : 'M3.5 2v8l6.5-4z');
+    tb.play.setAttribute('aria-label', sim.playing ? 'Pause' : 'Play');
+  }
+  if (tb.last.live !== sim.live) {
+    tb.last.live = sim.live;
+    tb.now.classList.toggle('on', sim.live);
+    tb.now.setAttribute('aria-pressed', sim.live);
+  }
+  // day and night over the day, at the center of the view (redrawn when either changes)
+  const day0 = new Date(t); day0.setHours(0, 0, 0, 0);
+  const lat = Math.round(globe.pitch / DEG / 2) * 2, lon = Math.round(globe.yaw / DEG / 2) * 2;
+  const trackKey = `${day0.getTime()} ${lat} ${lon}`;
+  if (trackKey !== tb.trackKey) {
+    tb.trackKey = trackKey;
+    const p = earthPoint(lat, lon), stops = [];
+    for (let i = 0; i <= 48; i++) {
+      const s = subsolar(day0.getTime() + i * 1800e3);
+      const el = Math.asin(Math.max(-1, Math.min(1, v3.dot(p, earthPoint(s.lat, s.lon))))) / DEG;
+      const k = Math.max(0, Math.min(1, (el + 12) / 18));      // night below -12°, day above +6°
+      const c = [[34, 41, 58], [122, 96, 112], [226, 205, 150]];
+      const j = k < 0.5 ? 0 : 1, f = k < 0.5 ? k * 2 : k * 2 - 1;
+      const rgb = c[j].map((v, q) => Math.round(v + (c[j + 1][q] - v) * f));
+      stops.push(`rgb(${rgb}) ${(i / 48 * 100).toFixed(1)}%`);
+    }
+    tb.slider.style.setProperty('--track', `linear-gradient(90deg, ${stops.join(', ')})`);
+  }
+  // real clouds: what is shown
+  let txt, cls = '';
+  if (!live.on) txt = 'Clouds: archive photo, not of this date · click for the real clouds';
+  else if (t < LIVE_FIRST) txt = 'No real clouds before June 2021 · archive photo';
+  else if (!live.pair) { txt = 'Real clouds: looking for the latest image…'; cls = 'wait'; }
+  else {
+    const { a, b, m } = live.pair, sh = live.shown;
+    const near = m < 0.5 || !(live.slots.get(b) || {}).raw ? a : b;
+    const ok = sh && (sh.A.ms === near || sh.B.ms === near);
+    if (ok) {
+      txt = `Real clouds · EUMETSAT, ${fmtUTC.format(near)} UTC` + (t > live.latest + SLOT ? ' (latest)' : '');
+      cls = 'live';
+    } else if ((live.slots.get(near) || {}).state === 'error') txt = 'Real clouds unavailable for now · archive photo';
+    else { txt = `Real clouds: loading ${fmtUTC.format(near)} UTC…`; cls = 'wait'; }
+  }
+  setText('clouds', tb.cloudsTxt, txt);
+  if (tb.last.cls !== cls) { tb.last.cls = cls; tb.clouds.className = cls; }
+  tb.clouds.title = live.on ? 'Show the archive photo of the clouds instead' : 'Show the real clouds of this date and time';
+  const credit = live.k > 0;
+  if (tb.last.credit !== credit) { tb.last.credit = credit; tb.credit.hidden = !credit; }
+}
+
+window.addEventListener('keydown', e => {
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  const inField = e.target && e.target.closest && e.target.closest('input, button');
+  if (e.key === 'g' || e.key === 'G') setMode((pendingMode || mode) === 'globe' ? 'orbit' : 'globe');
+  else if (e.key === 'n' || e.key === 'N') setLabels(!labelsOn);
+  else if (e.key === 'Escape' && selected) select(null);
+  else if (mode === 'globe' && !inField && e.key === ' ') { e.preventDefault(); setPlaying(!sim.playing); }
+  else if (mode === 'globe' && e.target !== tb.slider && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
+    e.preventDefault();
+    shiftTime((e.key === 'ArrowLeft' ? -1 : 1) * (e.shiftKey ? 864e5 : 3600e3));
+  }
+});
 
 // ---------------------------------------------------------------------------
 // Render loop
@@ -823,11 +1968,24 @@ function frame(now) {
   if (now - readyAt > 3000) adaptQuality(now, dtMs);
 
   const t = (now - start) * 0.001 + T_OFFSET;
-  updateCamera(t);
+  lastT = t;
+  const dt = Math.min(dtMs, 100) * 0.001;
+  const mf = modeFade(now);
+  spin.off += (spin.goal - spin.off) * (1 - Math.exp(-dt * 2.5));
+  let rot, cloudMap = maps.cloud, cloudW = TEX_W;
+  if (mode === 'globe') {
+    if (sim.playing) sim.t += dt * 1000 * PLAY_RATE;
+    updateGlobeCamera(dt);
+    rot = IDENT;
+    updateLive(now, dt);
+    const c = liveCloudMap();
+    if (c) { cloudMap = c; cloudW = LIVE_W; }
+    updateTimebar();
+  } else { updateCamera(t); rot = earthRotation(t); }
 
   gl.useProgram(progScene.p);
   const U = progScene.u;
-  [[maps.surf, U.uSurf], [maps.cloud, U.uCloud], [maps.water, U.uWater]].forEach(([tex, loc], i) => {
+  [[maps.surf, U.uSurf], [cloudMap, U.uCloud], [maps.water, U.uWater]].forEach(([tex, loc], i) => {
     gl.activeTexture(gl.TEXTURE0 + i);
     gl.bindTexture(gl.TEXTURE_2D, tex);
     gl.uniform1i(loc, i);
@@ -836,7 +1994,7 @@ function frame(now) {
   gl.bindTexture(gl.TEXTURE_3D, detailTex);
   gl.uniform1i(U.uDetail, 3);
   gl.activeTexture(gl.TEXTURE0);
-  gl.uniformMatrix3fv(U.uRot, true, earthRotation(t));
+  gl.uniformMatrix3fv(U.uRot, true, rot);
   gl.uniform3fv(U.uCamPos, cam.pos);
   gl.uniform3fv(U.uCamRight, cam.right);
   gl.uniform3fv(U.uCamUp, cam.up);
@@ -845,11 +2003,13 @@ function frame(now) {
   gl.uniform1f(U.uTanF, cam.tanF);
   gl.uniform1f(U.uAspect, cam.aspect);
   gl.uniform1f(U.uTime, t);
-  gl.uniform1f(U.uTexel, 2 * Math.PI / TEX_W);
-  gl.uniform1f(U.uExposure, EXPOSURE);
+  gl.uniform1f(U.uTexel, 2 * Math.PI / cloudW);
+  gl.uniform1f(U.uExposure, mode === 'globe' ? GLOBE_EXPOSURE : EXPOSURE);
+  gl.uniform1f(U.uLights, mode === 'globe' ? 0 : 1);
   gl.uniform2f(U.uRes, sceneW, sceneH);
   const fade = Math.min(1, (now - readyAt) / 2500);
-  gl.uniform1f(U.uFade, fade * fade * (3 - 2 * fade));
+  gl.uniform1f(U.uFade, fade * fade * (3 - 2 * fade) * mf);
+  if (labelsOn) updateLabels(rot, Math.min(1, fade * 2) * mf);
 
   gl.bindFramebuffer(gl.FRAMEBUFFER, target.fb);
   gl.viewport(0, 0, sceneW, sceneH);
@@ -868,7 +2028,8 @@ function frame(now) {
   gl.drawArrays(gl.TRIANGLES, 0, 3);
 }
 
-window.addEventListener('dblclick', () => {
+window.addEventListener('dblclick', e => {
+  if (e.target.closest && e.target.closest('#labels, #tools, #poiCard, #timebar')) return;
   if (!document.fullscreenElement) document.documentElement.requestFullscreen?.().catch(() => {});
   else document.exitFullscreen?.();
 });

@@ -74,15 +74,48 @@ The Earth seen from orbit, slowly rotating (one turn every 30 minutes), rendered
   low orbit, diagonal limb, sun just out of frame in the upper-right corner. The sun glints off
   the ocean below the limb, and the image is deliberately dark.
 - **Night side** (out of view with this lighting): softened terminator, city lights.
+- **Whole Earth** (button at the top right, or **G**): the globe seen from the distance of
+  geostationary orbit, lit as it is right now (the Sun's position is computed from the date and
+  time, so the seasons and the day/night line are real). Drag to turn it, scroll or pinch to zoom.
+  The procedural city lights are turned off there: they are not real cities.
+- **Time bar** (whole Earth view): change the day (‹ ›, or Shift + ← →) and the time of day
+  (slider, or ← → one hour at a time), let time run at one hour per second (▶ or Space), and
+  go back to the present (**Now**). The slider's track shows day and night over the day at the
+  center of the view. Times are local (the browser's time zone).
+- **Real clouds** (whole Earth view): the clouds of the time shown, from EUMETSAT's world cloud
+  map (infrared images of the geostationary weather satellites all around the Earth, one every
+  3 hours since June 2021, about 1–2 hours behind real time). The page reads them directly from
+  EUMETSAT's public map server (WMS, which allows it), so it stays a static page. Infrared
+  measures temperature: a cloud is what is colder than the clear ground or sea around it (the
+  warmest values over regions ~25° across, so that snow, cold seas and deserts in the morning
+  don't pass for clouds); a larger gap is needed over land. The two images around the time shown
+  are blended. The archive photo of the clouds fills the poles (not seen by these satellites) and
+  takes over before June 2021, if the server can't be reached, or when the line under the time
+  bar is clicked (choice remembered). Limits: low clouds, barely colder than the sea, are partly
+  missed; the map is 4K (2K on small screens), against 8K for the photo.
+- **Place names** (**Names** button, or **N**): about a hundred places (continents, oceans,
+  seas, deserts, mountain ranges, rivers, summits, cities, launch sites, landmarks). On the globe,
+  more names appear as you zoom in; from orbit, the places of the band that passes under the
+  camera (about 17–38° N: Sahara, Nile, Arabia, Himalayas, China, Japan, Hawaii, Mexico, Florida…)
+  are named as they go by. Names that would overlap a more important one are left out. A click on
+  a name opens a card (kind, key figure, coordinates, a short note); **Go there** turns the globe
+  onto the place, or, from orbit, spins the Earth until the place passes under the camera (or
+  opens the globe if it never does). Esc closes the card; the choice to show names is remembered.
 - **URL parameters**:
   - `?speed=2`: rotate twice as fast (the former `?vitesse=2` still works);
   - `?q=0.5`: force the render resolution;
   - `?tex=4k`: lighter textures;
-  - `?t=120`: start 120 s further into the rotation.
+  - `?t=120`: start 120 s further into the rotation;
+  - `?view=globe`: start with the whole Earth;
+  - `?time=2024-06-21T12:00Z`: show the globe at that date and time (instead of now);
+  - `?clouds=photo`: the archive photo of the clouds instead of the real clouds;
+  - `?labels=1`: start with the place names shown (`?labels=0`: hidden).
 - **Credits**:
   - surface: [NASA Visible Earth – Blue Marble](https://visibleearth.nasa.gov/collection/1484/blue-marble)
     (public domain);
-  - clouds: [Solar System Scope](https://www.solarsystemscope.com/textures/), CC BY 4.0 license.
+  - clouds: [Solar System Scope](https://www.solarsystemscope.com/textures/), CC BY 4.0 license;
+  - real clouds: [EUMETSAT](https://view.eumetsat.int/) world cloud map (IR 10.8 µm), with the
+    attribution "Contains modified EUMETSAT data" (shown while they are on screen).
 
   The credits are also shown at the bottom of the page.
 
@@ -115,12 +148,19 @@ its phase live.
   remembered). The panel fades out when the mouse rests.
 - **Interaction**: drag to turn around the Moon (including its far side), scroll or pinch to
   zoom, double-click for full screen; a button brings back the view from the Earth.
+- **Place names**: the **Names** button (top left) or **N** shows the names of the main maria,
+  craters, mountains, valleys and landing sites (Apollo, Luna, Chang'e, Chandrayaan-3, SLIM…),
+  on both sides of the Moon. More names appear as you zoom in, and names that would overlap a
+  more important one are left out. A click on a name opens a card (kind, size or landing date,
+  coordinates, a short note), outlines the feature on the Moon, and **Go there** turns and zooms
+  the view onto it; Esc closes the card. The choice is remembered.
 - **URL parameters**:
   - `?phase=7.4`: start at this age, in days (the current phase otherwise);
   - `?speed=2`: play the cycle twice as fast;
   - `?earthshine=2`: twice as much earthshine (`0`: none);
   - `?relief=2`: exaggerate the relief;
   - `?ui=0`: start with the phase control hidden (`?ui=1`: shown);
+  - `?labels=1`: start with the place names shown (`?labels=0`: hidden);
   - `?q=0.7`, `?tex=4k`, `?grain=0`: as for the Earth.
 - **Credits**: NASA's Scientific Visualization Studio
   ([CGI Moon Kit](https://svs.gsfc.nasa.gov/4720)), LRO / LROC (NASA / GSFC / Arizona State

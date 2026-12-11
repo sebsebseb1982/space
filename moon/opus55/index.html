@@ -21,8 +21,66 @@
   }
   #corner {
     position: fixed; right: 0.6rem; top: max(0.4rem, env(safe-area-inset-top)); text-align: right;
+    max-width: calc(100vw - 8rem);
     color: rgba(255, 255, 255, 0.28); font: 10px/1.5 system-ui, sans-serif; pointer-events: none;
   }
+
+  /* --- place names --- */
+  #names {
+    position: fixed; left: 0.6rem; top: max(0.6rem, env(safe-area-inset-top));
+    display: flex; gap: 6px; padding: 0 12px 0 9px;
+    font: 12px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    background: rgba(14, 14, 16, 0.55); color: #c9c6bf;
+    opacity: 0.55; transition: opacity 0.3s ease;
+  }
+  #names:hover, #names:focus-visible, #names.on { opacity: 1; }
+  #names.on { color: #f3d9a4; border-color: rgba(243, 217, 164, 0.35); }
+  #names svg { width: 14px; height: 14px; }
+  #labels { position: fixed; inset: 0; pointer-events: none; overflow: hidden; }
+  #labels[hidden], #poiCard[hidden] { display: none; }
+  #labels svg { position: absolute; inset: 0; width: 100%; height: 100%; }
+  #outline { fill: none; stroke: rgba(243, 217, 164, 0.75); stroke-width: 1.2; }
+  #outline.area { stroke-dasharray: 5 4; }
+  .lb, .mk { position: absolute; left: 0; top: 0; pointer-events: auto; cursor: pointer; visibility: hidden; }
+  .lb {
+    white-space: nowrap; font: 11px/14px system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    color: rgba(238, 234, 226, 0.88);
+    text-shadow: 0 0 3px #000, 0 0 6px rgba(0, 0, 0, 0.85), 0 1px 2px #000;
+  }
+  .lb.area { font-size: 10px; letter-spacing: 0.16em; text-transform: uppercase; color: rgba(238, 234, 226, 0.66); }
+  .lb.feature { font-style: italic; color: rgba(238, 234, 226, 0.74); }
+  .lb.site { color: #f3d9a4; }
+  .lb:hover, .lb.sel { color: #fff; }
+  .lb.site:hover, .lb.site.sel { color: #ffe9bd; }
+  .mk { width: 16px; height: 16px; margin: -8px 0 0 -8px; }
+  .mk::before {
+    content: ''; position: absolute; left: 5px; top: 5px; width: 6px; height: 6px; box-sizing: border-box;
+    border: 1.2px solid rgba(238, 234, 226, 0.85); border-radius: 50%; box-shadow: 0 0 2px #000;
+  }
+  .mk.site::before { border: 0; background: #f3d9a4; border-radius: 1px; transform: rotate(45deg) scale(0.9); }
+  .mk.sel::after {
+    content: ''; position: absolute; inset: 0; border-radius: 50%;
+    border: 1.5px solid rgba(243, 217, 164, 0.9); animation: pulse 1.6s ease-out infinite;
+  }
+  @keyframes pulse { from { transform: scale(0.5); opacity: 1; } to { transform: scale(1.8); opacity: 0; } }
+  #poiCard {
+    position: fixed; left: 0.6rem; top: calc(max(0.6rem, env(safe-area-inset-top)) + 40px);
+    width: min(300px, calc(100vw - 1.2rem)); box-sizing: border-box; padding: 12px 14px 12px;
+    background: rgba(14, 14, 16, 0.72);
+    -webkit-backdrop-filter: blur(12px); backdrop-filter: blur(12px);
+    border: 1px solid rgba(255, 255, 255, 0.08); border-radius: 14px;
+    color: #e6e3dc; font: 13px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  #poiKind { color: #9a978f; font-size: 11px; letter-spacing: 0.06em; text-transform: uppercase; padding-right: 26px; }
+  #poiName { margin: 2px 0 2px; font-size: 17px; font-weight: 500; }
+  #poiFacts { color: #b9b5ad; font-size: 12px; font-variant-numeric: tabular-nums; }
+  #poiText { margin: 8px 0 10px; color: #d6d2ca; }
+  #poiClose {
+    position: absolute; top: 6px; right: 6px; width: 26px; height: 26px; min-width: 0; padding: 0;
+    background: none; border: 0; color: #8d8a83;
+  }
+  #poiClose:hover { color: #e6e3dc; background: rgba(255, 255, 255, 0.08); }
+  #poiClose svg { width: 10px; height: 10px; }
 
   /* --- phase panel --- */
   #panel {
@@ -120,8 +178,18 @@
 <body>
 <canvas id="gl"></canvas>
 <div id="loading">Loading the Moon…</div>
-<div id="corner">Drag to turn · scroll or pinch to zoom · double-click for full screen · H hides the phase control<br>
+<div id="labels" hidden><svg aria-hidden="true"><path id="outline"/></svg></div>
+<div id="corner">Drag to turn · scroll or pinch to zoom · double-click for full screen · H hides the phase control · N shows place names<br>
 Imagery and relief: NASA / GSFC / Arizona State University (LRO)</div>
+<button class="btn" id="names" type="button" aria-pressed="false" title="Show place names (N)"><svg viewBox="0 0 14 14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M7 13s4.2-4.1 4.2-7.2a4.2 4.2 0 0 0-8.4 0C2.8 8.9 7 13 7 13z"/><circle cx="7" cy="5.8" r="1.5"/></svg><span>Names</span></button>
+<div id="poiCard" role="dialog" aria-labelledby="poiName" hidden>
+  <button class="btn" id="poiClose" type="button" aria-label="Close (Esc)" title="Close (Esc)"><svg viewBox="0 0 10 10" aria-hidden="true" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M1.5 1.5l7 7M8.5 1.5l-7 7"/></svg></button>
+  <div id="poiKind"></div>
+  <h2 id="poiName"></h2>
+  <div id="poiFacts"></div>
+  <p id="poiText"></p>
+  <button class="btn" id="poiGo" type="button">Go there</button>
+</div>
 <button class="btn" id="earthView" type="button" hidden>Back to the view from Earth</button>
 <div id="panel">
   <button class="btn" id="hide" type="button" aria-label="Hide the phase control (H)" title="Hide (H)"><svg viewBox="0 0 12 12" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M2.5 4.5L6 8l3.5-3.5"/></svg></button>
@@ -152,6 +220,7 @@ Imagery and relief: NASA / GSFC / Arizona State University (LRO)</div>
 //   ?q=0.7          force the render resolution (adaptive otherwise)
 //   ?tex=4k         lighter textures
 //   ?grain=0        no photographic grain (?grain=2: twice as strong)
+//   ?labels=1       start with the place names shown (?labels=0: hidden; remembered otherwise)
 // ---------------------------------------------------------------------------
 const params = new URLSearchParams(location.search);
 const num = (k, def) => { const v = parseFloat(params.get(k)); return Number.isFinite(v) ? v : def; };
@@ -720,6 +789,10 @@ window.addEventListener('keydown', e => {
     setAge(phase.target + (e.key === 'ArrowRight' ? 1 : -1) * (e.shiftKey ? 0.1 : 1));
   } else if ((e.key === 'h' || e.key === 'H') && !e.ctrlKey && !e.metaKey && !e.altKey) {
     setPanelHidden(!panelHidden, true);
+  } else if ((e.key === 'n' || e.key === 'N') && !e.ctrlKey && !e.metaKey && !e.altKey) {
+    setLabels(!labelsOn);
+  } else if (e.key === 'Escape' && selected) {
+    select(null);
   } else if (e.key === ' ' && e.target.tagName !== 'BUTTON') {
     e.preventDefault();
     setPlaying(!phase.playing);
@@ -794,15 +867,21 @@ function updatePhase(dt) {
 // around the Moon, wheel / pinch to zoom (narrower field).
 // ---------------------------------------------------------------------------
 const D = 60;
-const view = { yaw: 0, pitch: 0, zoom: 1, zoomS: 1, vyaw: 0, vpitch: 0, home: false, reserve: -1 };
+// view.goal: an orientation to glide to ({ yaw, pitch, zoom, home }), e.g. back to the view from
+// the Earth or onto a named place
+const view = { yaw: 0, pitch: 0, zoom: 1, zoomS: 1, vyaw: 0, vpitch: 0, goal: null, reserve: -1 };
 const cam = { pos: [0, 0, D], fwd: [0, 0, -1], right: [1, 0, 0], up: [0, 1, 0], tanF: 0.02, aspect: 1, shift: 0 };
+const angDiff = (a, b) => Math.atan2(Math.sin(a - b), Math.cos(a - b));
 
 function updateCamera(dt) {
-  if (view.home) {
-    const k = 1 - Math.exp(-dt * 4);
-    view.yaw -= view.yaw * k; view.pitch -= view.pitch * k;
-    view.zoom += (1 - view.zoom) * k;
-    if (Math.abs(view.yaw) + Math.abs(view.pitch) < 1e-4) { view.yaw = view.pitch = 0; view.home = false; }
+  if (view.goal) {
+    const g = view.goal, k = 1 - Math.exp(-dt * 4);
+    const dy = angDiff(g.yaw, view.yaw), dp = g.pitch - view.pitch;
+    view.yaw += dy * k; view.pitch += dp * k;
+    view.zoom += (g.zoom - view.zoom) * k;
+    if (Math.abs(dy) + Math.abs(dp) < 1e-4 && Math.abs(g.zoom - view.zoom) < 1e-3) {
+      view.yaw = g.yaw; view.pitch = g.pitch; view.zoom = g.zoom; view.goal = null;
+    }
   } else if (!dragging) {
     view.yaw += view.vyaw * dt;
     view.pitch += view.vpitch * dt;
@@ -826,26 +905,33 @@ function updateCamera(dt) {
   const radiusPx = Math.min(0.43 * (cssH - reserve), 0.46 * cssW);
   const tanF = Math.tan(Math.asin(1 / D)) * (cssH / 2) / radiusPx / view.zoomS;
   Object.assign(cam, { pos, fwd, right, up, aspect, tanF, shift: reserve / cssH });
-  ui.earthView.hidden = Math.abs(view.yaw) + Math.abs(view.pitch) < 0.03 || view.home;
+  ui.earthView.hidden = Math.abs(view.yaw) + Math.abs(view.pitch) < 0.03 ||!!(view.goal && view.goal.home);
 }
 
 const pointers = new Map();
 let dragging = false, pinch0 = 0, zoom0 = 1, lastMove = 0;
-canvas.addEventListener('pointerdown', e => {
+// a press on a place name: a tap selects it, a drag turns the Moon as anywhere else
+let tap = null;
+function pointerDown(e) {
+  if (e.button > 0) return;
   canvas.setPointerCapture(e.pointerId);
   pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  const i = e.target.dataset ? e.target.dataset.place : undefined;
+  tap = pointers.size === 1 && i !== undefined ? { id: e.pointerId, place: PLACES[+i], x: e.clientX, y: e.clientY } : null;
   dragging = true;
-  view.home = false;
+  view.goal = null;
   canvas.classList.add('drag');
   view.vyaw = view.vpitch = 0;
   if (pointers.size === 2) {
     const [a, b] = [...pointers.values()];
     pinch0 = Math.hypot(a.x - b.x, a.y - b.y); zoom0 = view.zoom;
   }
-});
+}
+canvas.addEventListener('pointerdown', pointerDown);
 canvas.addEventListener('pointermove', e => {
   const p = pointers.get(e.pointerId);
   if (!p) return;
+  if (tap && Math.hypot(e.clientX - tap.x, e.clientY - tap.y) > 6) tap = null;
   const dx = e.clientX - p.x, dy = e.clientY - p.y;
   p.x = e.clientX; p.y = e.clientY;
   if (pointers.size === 1) {
@@ -862,6 +948,8 @@ canvas.addEventListener('pointermove', e => {
   }
 });
 function endPointer(e) {
+  if (tap && tap.id === e.pointerId && e.type === 'pointerup') select(tap.place === selected ? null : tap.place);
+  tap = null;
   pointers.delete(e.pointerId);
   if (pointers.size === 0) {
     dragging = false;
@@ -872,16 +960,337 @@ function endPointer(e) {
 }
 canvas.addEventListener('pointerup', endPointer);
 canvas.addEventListener('pointercancel', endPointer);
-function setZoom(z) { view.zoom = Math.max(1, Math.min(5, z)); view.home = false; }
-canvas.addEventListener('wheel', e => {
+function setZoom(z) { view.zoom = Math.max(1, Math.min(5, z)); view.goal = null; }
+function onWheel(e) {
   e.preventDefault();
   setZoom(view.zoom * Math.exp(-e.deltaY * (e.deltaMode === 1 ? 0.05 : 0.0015)));
-}, { passive: false });
+}
+canvas.addEventListener('wheel', onWheel, { passive: false });
 canvas.addEventListener('dblclick', () => {
   if (!document.fullscreenElement) document.documentElement.requestFullscreen?.().catch(() => {});
   else document.exitFullscreen?.();
 });
-ui.earthView.addEventListener('click', () => { view.home = true; view.vyaw = view.vpitch = 0; });
+ui.earthView.addEventListener('click', () => {
+  view.goal = { yaw: 0, pitch: 0, zoom: 1, home: true };
+  view.vyaw = view.vpitch = 0;
+});
+
+// ---------------------------------------------------------------------------
+// Place names (button, N key or ?labels=1): the main maria, craters, mountains and landing
+// sites; a tap on a name opens a card about it.
+//   lat / lon: degrees, east positive; size: km (diameter, or length for ranges, valleys
+//   and faults); r: 1 always named, 2 from zoom ×1.6, 3 from zoom ×2.6 (names that would
+//   overlap a more important one are left out); en: English name
+// ---------------------------------------------------------------------------
+const KIND = {
+  //        card label        style      size
+  mare:   ['Mare (lava plain)', 'area',    'across'],
+  bay:    ['Sinus (bay)',       'area',    'across'],
+  basin:  ['Impact basin',      'area',    'across'],
+  crater: ['Crater',            'crater',  'across'],
+  range:  ['Mountain range',    'feature', 'long'],
+  valley: ['Valley',            'feature', 'long'],
+  rille:  ['Sinuous rille',     'feature', 'long'],
+  fault:  ['Fault',             'feature', 'long'],
+  site:   ['Landing site',      'site'],
+  impact: ['Impact site',       'site']
+};
+const PLACES = [
+  // --- maria and basins ---
+  { n: 'Oceanus Procellarum', en: 'Ocean of Storms', k: 'mare', lat: 18.4, lon: -57.4, size: 2568, r: 1,
+    t: 'The largest of the dark plains, about 4 million km², with no clear basin around it. Its lavas are among the youngest on the Moon: those brought back by Chang’e 5 are about 2 billion years old. Luna 9, Apollo 12 and Chang’e 5 landed on it.' },
+  { n: 'Mare Imbrium', en: 'Sea of Showers', k: 'mare', lat: 32.8, lon: -15.6, size: 1146, r: 1,
+    t: 'An impact basin about 3.9 billion years old, later flooded by lava. The Apennines, the Carpathians and the Alps are pieces of its rim. Lunokhod 1, the first rover on another world, and Chang’e 3 landed on its plains.' },
+  { n: 'Mare Serenitatis', en: 'Sea of Serenity', k: 'mare', lat: 28.0, lon: 17.5, size: 674, r: 1,
+    t: 'A round basin flooded with lava, darker at its edges than at its center. Apollo 17 landed in the Taurus–Littrow valley on its southeastern shore, and Lunokhod 2 explored its eastern edge in 1973.' },
+  { n: 'Mare Tranquillitatis', en: 'Sea of Tranquility', k: 'mare', lat: 8.5, lon: 31.4, size: 873, r: 1,
+    t: 'Its basalts are rich in titanium, which gives it a bluish tint in color-enhanced pictures. Apollo 11 landed near its southwestern edge in 1969; Ranger 8 and Surveyor 5 had come before.' },
+  { n: 'Mare Crisium', en: 'Sea of Crises', k: 'mare', lat: 17.0, lon: 59.1, size: 556, r: 1,
+    t: 'Isolated east of the other maria. Seen from the Earth it looks stretched north–south, but foreshortening hides that it is actually wider east–west. Luna 24 brought back samples from it in 1976, and Blue Ghost landed there in 2025.' },
+  { n: 'Mare Fecunditatis', en: 'Sea of Fertility', k: 'mare', lat: -7.8, lon: 53.7, size: 909, r: 1,
+    t: 'In 1970 Luna 16 brought back the first robotic samples of the Moon from its northeastern part. Messier and Messier A, two small craters with a pair of straight rays like a comet’s tail, lie on its plain.' },
+  { n: 'Mare Nectaris', en: 'Sea of Nectar', k: 'mare', lat: -15.2, lon: 35.5, size: 333, r: 1,
+    t: 'A small sea in a basin whose impact names an era of lunar history, the Nectarian. Theophilus, Cyrillus and Catharina line its western shore.' },
+  { n: 'Mare Nubium', en: 'Sea of Clouds', k: 'mare', lat: -21.3, lon: -16.6, size: 715, r: 1,
+    t: 'A wide plain south of the center of the disk, crossed in its eastern part by Rupes Recta, the Straight Wall. In 1964 Ranger 7 sent the first close-up pictures of the Moon from its northern edge, since named Mare Cognitum, “the sea that has become known”.' },
+  { n: 'Mare Humorum', en: 'Sea of Moisture', k: 'mare', lat: -24.4, lon: -38.6, size: 389, r: 1,
+    t: 'A round basin flooded with lava and ringed by mountains and faults. Gassendi, a crater whose floor was lifted and cracked by magma, sits on its northern shore.' },
+  { n: 'Mare Frigoris', en: 'Sea of Cold', k: 'mare', lat: 56.0, lon: 1.4, size: 1596, r: 2,
+    t: 'A long, narrow band of lava stretching across the north, beyond Plato and the Alps.' },
+  { n: 'Mare Vaporum', en: 'Sea of Vapors', k: 'mare', lat: 13.3, lon: 3.6, size: 245, r: 2,
+    t: 'A small lava plain between Mare Serenitatis and Mare Imbrium, bordered to the north by the Apennines.' },
+  { n: 'Sinus Iridum', en: 'Bay of Rainbows', k: 'bay', lat: 44.1, lon: -31.5, size: 236, r: 2,
+    t: 'Half a crater, open onto Mare Imbrium. When sunrise reaches it, a few days before full moon, the peaks of its Jura mountains catch the light while the bay is still dark: the “golden handle”.' },
+  { n: 'Mare Orientale', en: 'Eastern Sea', k: 'basin', lat: -19.4, lon: -92.8, size: 930, r: 1,
+    t: 'The youngest and best preserved of the large basins: a target about 930 km across, ringed by three circles of mountains. It sits on the western limb, seen edge-on from the Earth; it was named “eastern” before astronomers swapped east and west on lunar maps.' },
+  { n: 'Mare Moscoviense', en: 'Sea of Moscow', k: 'mare', lat: 27.3, lon: 147.9, size: 277, r: 1,
+    t: 'One of the few maria of the far side, where the crust is thicker and lava rarely reached the surface. It was discovered in 1959 on the pictures of Luna 3, the first ever taken of the far side.' },
+  { n: 'South Pole–Aitken basin', k: 'basin', lat: -53, lon: -169, size: 2500, r: 1,
+    t: 'The largest and oldest known basin on the Moon: about 2,500 km across and up to 8 km deep, covering much of the southern far side. The impact may have dug down to the mantle. Chang’e 4 and Chang’e 6 landed inside it.' },
+  // --- craters ---
+  { n: 'Tycho', k: 'crater', lat: -43.3, lon: -11.2, size: 85, r: 1,
+    t: 'One of the youngest large craters, about 108 million years old. Its bright rays stretch over 1,500 km and dominate the full Moon. Surveyor 7 landed on its northern rim in 1968.' },
+  { n: 'Copernicus', k: 'crater', lat: 9.6, lon: -20.1, size: 93, r: 1,
+    t: 'About 800 million years old, with terraced walls 3.8 km deep and a group of central peaks. Its rays and chains of secondary craters spread over Mare Imbrium and Oceanus Procellarum; it names the most recent era of lunar history, the Copernican.' },
+  { n: 'Kepler', k: 'crater', lat: 8.1, lon: -38.0, size: 31, r: 1,
+    t: 'A small crater whose bright rays meet those of Copernicus and Aristarchus, in the middle of Oceanus Procellarum.' },
+  { n: 'Aristarchus', k: 'crater', lat: 23.7, lon: -47.4, size: 40, r: 1,
+    t: 'The brightest large feature on the Moon, visible even in earthshine. It lies on the edge of a volcanic plateau where Vallis Schröteri begins, and is the place most often reported for “transient lunar phenomena”.' },
+  { n: 'Plato', k: 'crater', lat: 51.6, lon: -9.4, size: 101, r: 1,
+    t: 'A crater with a flat floor of dark lava, smooth as a lake, on the northern shore of Mare Imbrium next to the Alps.' },
+  { n: 'Clavius', k: 'crater', lat: -58.4, lon: -14.4, size: 231, r: 1,
+    t: 'One of the largest craters on the near side, with a curving line of smaller craters across its floor. In 2020 the SOFIA airborne telescope detected water molecules in the sunlit ground near it.' },
+  { n: 'Grimaldi', k: 'crater', lat: -5.2, lon: -68.6, size: 173, r: 2,
+    t: 'An old basin with one of the darkest floors on the Moon, easy to spot close to the western limb.' },
+  { n: 'Ptolemaeus', k: 'crater', lat: -9.3, lon: -1.9, size: 153, r: 2,
+    t: 'A large walled plain flooded with lava, near the center of the disk. Alphonsus and Arzachel follow it to the south, in a chain along the central meridian.' },
+  { n: 'Alphonsus', k: 'crater', lat: -13.4, lon: -3.2, size: 108, r: 3,
+    t: 'A crater with a central peak and dark volcanic deposits on its floor. Ranger 9 crashed into it in 1965, sending pictures that were broadcast live on television.' },
+  { n: 'Arzachel', k: 'crater', lat: -18.2, lon: -1.9, size: 97, r: 3,
+    t: 'A crater with high terraced walls, an off-center peak and a rille across its floor.' },
+  { n: 'Theophilus', k: 'crater', lat: -11.4, lon: 26.4, size: 100, r: 2,
+    t: 'A deep crater with terraced walls and central peaks on the shore of Mare Nectaris. Younger than its neighbors Cyrillus and Catharina, it cuts into the rim of Cyrillus.' },
+  { n: 'Langrenus', k: 'crater', lat: -8.9, lon: 61.1, size: 132, r: 2,
+    t: 'A crater with terraced walls and a central peak on the eastern shore of Mare Fecunditatis, bright under a high Sun.' },
+  { n: 'Petavius', k: 'crater', lat: -25.3, lon: 60.4, size: 177, r: 2,
+    t: 'A large crater with a domed floor, a double wall in places and a rille running from its central peaks to its rim.' },
+  { n: 'Archimedes', k: 'crater', lat: 29.7, lon: -4.0, size: 81, r: 2,
+    t: 'A crater flooded with lava, without a central peak, on the plain of Mare Imbrium.' },
+  { n: 'Eratosthenes', k: 'crater', lat: 14.5, lon: -11.3, size: 58, r: 3,
+    t: 'A crater with central peaks at the southwestern end of the Apennines. It names an era of lunar history, the Eratosthenian.' },
+  { n: 'Gassendi', k: 'crater', lat: -17.6, lon: -40.1, size: 110, r: 3,
+    t: 'A crater on the northern shore of Mare Humorum whose floor was lifted and cracked by magma rising beneath it.' },
+  { n: 'Shackleton', k: 'crater', lat: -89.67, lon: 129.78, size: 21, r: 2,
+    t: 'On the south pole. Its rim is in sunlight most of the time, while its floor never sees the Sun and is cold enough to trap water ice. Several Artemis landing regions surround it.' },
+  { n: 'Tsiolkovskiy', k: 'crater', lat: -20.4, lon: 129.1, size: 185, r: 1,
+    t: 'A far-side crater with a dark floor of lava around a bright central peak: a rare contrast on the far side, where maria are few.' },
+  // --- mountains, valleys, faults ---
+  { n: 'Montes Apenninus', en: 'Apennines', k: 'range', lat: 18.9, lon: -3.7, size: 600, r: 2,
+    t: 'The most prominent range on the Moon, part of the rim of the Imbrium basin. Mons Huygens, its highest peak, rises about 5.5 km. Apollo 15 landed at its foot.' },
+  { n: 'Montes Alpes', en: 'Alps', k: 'range', lat: 46.4, lon: -0.8, size: 281, r: 2,
+    t: 'Part of the northeastern rim of the Imbrium basin, cut by Vallis Alpes. Mons Blanc rises about 3.6 km.' },
+  { n: 'Montes Caucasus', en: 'Caucasus', k: 'range', lat: 38.4, lon: 10.0, size: 445, r: 3,
+    t: 'A range of the Imbrium basin’s rim, continuing the Apennines to the north beyond a gap that joins Mare Imbrium and Mare Serenitatis.' },
+  { n: 'Vallis Alpes', en: 'Alpine Valley', k: 'valley', lat: 49.0, lon: 3.6, size: 166, r: 3,
+    t: 'A straight valley across the Alps, from Mare Imbrium to Mare Frigoris, with a thin lava rille along its floor.' },
+  { n: 'Vallis Schröteri', en: 'Schröter’s Valley', k: 'rille', lat: 26.2, lon: -50.8, size: 168, r: 3,
+    t: 'The largest sinuous rille on the Moon: a channel cut by flowing lava, up to 10 km wide and 1 km deep, winding north of Aristarchus from a source called the Cobra’s Head.' },
+  { n: 'Rupes Recta', en: 'Straight Wall', k: 'fault', lat: -22.1, lon: -7.8, size: 110, r: 2,
+    t: 'A fault about 250 m high. Its slope is gentle, but under a low Sun it shows as a dark line around first quarter (its shadow), and as a bright one around last quarter.' },
+  // --- landing and impact sites ---
+  { n: 'Luna 2', k: 'impact', lat: 29.1, lon: 0.0, date: '14 September 1959', r: 2,
+    t: 'The first human-made object to reach another world: a Soviet probe that struck the Moon between Archimedes and Autolycus.' },
+  { n: 'Luna 9', k: 'site', lat: 7.08, lon: -64.37, date: '3 February 1966', r: 2,
+    t: 'The first soft landing on another world, and the first pictures from the surface of the Moon, which showed that its ground could bear a lander.' },
+  { n: 'Apollo 11', k: 'site', lat: 0.674, lon: 23.473, date: '20 July 1969', r: 1,
+    t: 'Neil Armstrong and Buzz Aldrin, the first humans on the Moon, at Tranquility Base, while Michael Collins stayed in orbit. They brought back 21.5 kg of rock and soil.' },
+  { n: 'Apollo 12', k: 'site', lat: -3.012, lon: -23.422, date: '19 November 1969', r: 1,
+    t: 'Pete Conrad and Alan Bean landed within walking distance of Surveyor 3, a robotic lander from 1967, and brought pieces of it back to the Earth.' },
+  { n: 'Luna 16', k: 'site', lat: -0.68, lon: 56.30, date: '20 September 1970', r: 3,
+    t: 'The first robotic sample return: 101 g of soil from Mare Fecunditatis.' },
+  { n: 'Lunokhod 1', k: 'site', lat: 38.24, lon: -35.0, date: '17 November 1970 (Luna 17)', r: 2,
+    t: 'The first rover on another world, driven from the Earth: it covered about 10 km in ten months. Its laser reflector, lost for decades, was found again in 2010 and is still used.' },
+  { n: 'Apollo 14', k: 'site', lat: -3.645, lon: -17.471, date: '5 February 1971', r: 1,
+    t: 'Alan Shepard and Edgar Mitchell explored the Fra Mauro hills, thought to be debris thrown out by the Imbrium impact. Shepard hit two golf balls.' },
+  { n: 'Apollo 15', k: 'site', lat: 26.132, lon: 3.634, date: '30 July 1971', r: 1,
+    t: 'David Scott and James Irwin landed between the Apennines and Hadley Rille and drove the first Lunar Roving Vehicle. They found the “Genesis Rock”, a piece of the ancient crust.' },
+  { n: 'Apollo 16', k: 'site', lat: -8.973, lon: 15.500, date: '21 April 1972', r: 1,
+    t: 'John Young and Charles Duke, the only Apollo landing in the central highlands (Descartes). The highlands were thought to be volcanic; their rocks turned out to be impact breccias.' },
+  { n: 'Apollo 17', k: 'site', lat: 20.191, lon: 30.772, date: '11 December 1972', r: 1,
+    t: 'Eugene Cernan and the geologist Harrison Schmitt, the last people to walk on the Moon so far, in the Taurus–Littrow valley. They found orange soil, made of beads of volcanic glass.' },
+  { n: 'Chang’e 3', k: 'site', lat: 44.12, lon: -19.51, date: '14 December 2013', r: 3,
+    t: 'The first soft landing on the Moon since 1976, with the Yutu rover, in northern Mare Imbrium.' },
+  { n: 'Chang’e 4', k: 'site', lat: -45.44, lon: 177.60, date: '3 January 2019', r: 1,
+    t: 'The first landing on the far side, in Von Kármán crater inside the South Pole–Aitken basin. Its rover, Yutu-2, kept driving for years, in touch with the Earth through the Queqiao relay satellite.' },
+  { n: 'Chang’e 5', k: 'site', lat: 43.06, lon: -51.92, date: '1 December 2020', r: 2,
+    t: 'Brought back 1.73 kg of samples from the Mons Rümker region of Oceanus Procellarum: lavas about 2 billion years old, younger than any brought back by Apollo or Luna.' },
+  { n: 'Chandrayaan-3', k: 'site', lat: -69.37, lon: 32.32, date: '23 August 2023', r: 2,
+    t: 'India’s Vikram lander and Pragyan rover: the first landing in the south polar region, about 600 km from the pole.' },
+  { n: 'SLIM', k: 'site', lat: -13.32, lon: 25.25, date: '19 January 2024', r: 2,
+    t: 'Japan’s precision lander touched down less than 100 m from its target, then tipped onto its nose; it still sent pictures and survived several lunar nights.' },
+  { n: 'IM-1 Odysseus', k: 'site', lat: -80.13, lon: 1.44, date: '22 February 2024', r: 2,
+    t: 'The first commercial landing, and the first American one since 1972, near Malapert A close to the south pole. It tipped onto its side but kept working for a week.' },
+  { n: 'Chang’e 6', k: 'site', lat: -41.63, lon: -153.98, date: '1 June 2024', r: 1,
+    t: 'Brought back 1.9 kg of samples, the first ever from the far side, from the Apollo basin inside the South Pole–Aitken basin.' },
+  { n: 'Blue Ghost', k: 'site', lat: 18.56, lon: 61.81, date: '2 March 2025', r: 2,
+    t: 'Firefly Aerospace’s lander, the first fully successful commercial landing, near Mons Latreille in Mare Crisium. It worked through a whole lunar day and filmed the sunset from the surface.' }
+];
+
+const lbl = {
+  layer: document.getElementById('labels'),
+  outline: document.getElementById('outline'),
+  btn: document.getElementById('names'),
+  card: document.getElementById('poiCard'),
+  measured: false
+};
+const MOON_KM = 1737.4;
+const fmtCoord = (v, pos, neg) => `${Math.abs(v).toFixed(1)}° ${v >= 0 ? pos : neg}`;
+PLACES.forEach((p, i) => {
+  const la = p.lat * DEG, lo = p.lon * DEG;
+  p.pos = [Math.cos(la) * Math.sin(lo), Math.sin(la), Math.cos(la) * Math.cos(lo)];
+  p.east = [Math.cos(lo), 0, -Math.sin(lo)];
+  p.north = [-Math.sin(la) * Math.sin(lo), Math.cos(la), -Math.sin(la) * Math.cos(lo)];
+  p.kind = KIND[p.k];
+  p.style = p.kind[1];
+  p.minZoom = [0, 1, 1.6, 2.6][p.r];
+  p.size = p.size || 0;
+  p.state = { vis: false, x: -1e4, y: -1e4, a: -1, mk: false };
+  p.el = document.createElement('div');
+  p.el.className = 'lb ' + p.style;
+  p.el.textContent = p.n;
+  p.el.dataset.place = i;
+  p.el.title = p.en ? `${p.n} (${p.en})` : p.n;
+  lbl.layer.appendChild(p.el);
+  if (p.style === 'crater' || p.style === 'site') {
+    p.mk = document.createElement('div');
+    p.mk.className = 'mk ' + p.style;
+    p.mk.dataset.place = i;
+    p.mk.title = p.el.title;
+    lbl.layer.appendChild(p.mk);
+  }
+});
+// placement order: the most important names first (ties: the largest features)
+const ORDER = PLACES.slice().sort((a, b) => a.r - b.r || b.size - a.size);
+lbl.layer.addEventListener('pointerdown', pointerDown);
+lbl.layer.addEventListener('wheel', onWheel, { passive: false });
+
+function project(p) {
+  const d = [p[0] - cam.pos[0], p[1] - cam.pos[1], p[2] - cam.pos[2]];
+  const z = v3.dot(d, cam.fwd);
+  const x = v3.dot(d, cam.right) / (z * cam.aspect * cam.tanF);
+  const y = v3.dot(d, cam.up) / (z * cam.tanF) + cam.shift;
+  return [(x + 1) * 0.5 * cssW, (1 - y) * 0.5 * cssH];
+}
+const smooth = (a, b, x) => { const t = Math.max(0, Math.min(1, (x - a) / (b - a))); return t * t * (3 - 2 * t); };
+
+let labelsOn = false, selected = null;
+function setLabels(on) {
+  labelsOn = on;
+  lbl.btn.classList.toggle('on', on);
+  lbl.btn.setAttribute('aria-pressed', on);
+  lbl.btn.title = on ? 'Hide place names (N)' : 'Show place names (N)';
+  lbl.layer.hidden = !on;
+  if (!on) select(null);
+  try { localStorage.setItem('moon.labels', on ? 'shown' : 'hidden'); } catch (e) {}
+}
+lbl.btn.addEventListener('click', () => setLabels(!labelsOn));
+{
+  let saved = null;
+  try { saved = localStorage.getItem('moon.labels'); } catch (e) {}
+  if (params.get('labels') === '1' || (params.get('labels') !== '0' && saved === 'shown')) setLabels(true);
+}
+
+function select(p) {
+  if (selected) {
+    selected.el.classList.remove('sel');
+    if (selected.mk) selected.mk.classList.remove('sel');
+  }
+  selected = p;
+  lbl.outline.setAttribute('d', '');
+  if (!p) { lbl.card.hidden = true; return; }
+  p.el.classList.add('sel');
+  if (p.mk) p.mk.classList.add('sel');
+  document.getElementById('poiKind').textContent = p.kind[0] + (p.en ? ' · ' + p.en : '');
+  document.getElementById('poiName').textContent = p.n;
+  const where = `${fmtCoord(p.lat, 'N', 'S')}, ${fmtCoord(p.lon, 'E', 'W')}`;
+  const what = p.date ? p.date
+    : `${p.size.toLocaleString('en-US')} km ${p.kind[2] === 'long' ? 'long' : 'across'}`;
+  document.getElementById('poiFacts').textContent = `${what} · ${where}`;
+  document.getElementById('poiText').textContent = p.t;
+  lbl.card.hidden = false;
+}
+document.getElementById('poiClose').addEventListener('click', () => select(null));
+// glide so that the place faces the camera, close enough to see it well
+document.getElementById('poiGo').addEventListener('click', () => {
+  if (!selected) return;
+  const p = selected;
+  const r = p.size ? p.size / 2 / MOON_KM : 0;
+  const zoom = r ? Math.max(1, Math.min(5, 0.35 / r)) : 3;
+  view.goal = { yaw: p.lon * DEG, pitch: Math.max(-1.45, Math.min(1.45, p.lat * DEG)), zoom };
+  view.vyaw = view.vpitch = 0;
+});
+
+function overlaps(b, boxes) {
+  for (const o of boxes) if (b[0] < o[2] && b[2] > o[0] && b[1] < o[3] && b[3] > o[1]) return true;
+  return false;
+}
+function updateLabels(fade) {
+  if (!lbl.measured) {
+    for (const p of PLACES) { p.w = p.el.offsetWidth; p.h = p.el.offsetHeight; }
+    lbl.measured = PLACES[0].w > 0;
+  }
+  const camDir = v3.norm(cam.pos);
+  const pxPerRadius = cssH / 2 / (D * cam.tanF);   // size of the Moon's radius on screen (approx.)
+  // 1. which places are in view, and their markers (names must not cover any marker)
+  const boxes = [];
+  for (const p of PLACES) {
+    const s = p.state;
+    const mu = v3.dot(p.pos, camDir);
+    p.on = false;
+    if (mu > 0.03 && (view.zoomS >= p.minZoom || p === selected)) {
+      [p.px, p.py] = project(p.pos);
+      p.a = smooth(0.03, 0.2, mu) * fade;
+      p.on = p.px > -200 && p.px < cssW + 200 && p.py > -50 && p.py < cssH + 50;
+    }
+    if (!p.mk) continue;
+    if (p.on !== s.mk) { p.mk.style.visibility = p.on ? 'visible' : 'hidden'; s.mk = p.on; }
+    if (!p.on) continue;
+    p.mk.style.transform = `translate(${p.px.toFixed(1)}px,${p.py.toFixed(1)}px)`;
+    p.mk.style.opacity = p.a.toFixed(2);
+    boxes.push([p.px - 4, p.py - 4, p.px + 4, p.py + 4]);
+  }
+  // 2. names, most important first, each where it overlaps nothing already placed
+  const place = p => {
+    const s = p.state;
+    let vis = false, x = 0, y = 0;
+    if (p.on) {
+      // beside their marker (right, else left), or on the area they name: at its center, else
+      // shifted a little within it
+      let cands;
+      if (p.mk) cands = [[p.px + 8, p.py - p.h / 2], [p.px - 8 - p.w, p.py - p.h / 2]];
+      else {
+        const k = Math.min(40, 0.3 * p.size / 2 / MOON_KM * pxPerRadius);
+        const cx = Math.max(4, Math.min(cssW - 4 - p.w, p.px - p.w / 2)), cy = p.py - p.h / 2;
+        cands = [[cx, cy], [cx - k, cy], [cx + k, cy], [cx, cy - k], [cx, cy + k]];
+      }
+      for (const [bx, by] of cands) {
+        const b = [bx - 3, by - 1, bx + p.w + 3, by + p.h + 1];
+        if (p !== selected && overlaps(b, boxes)) continue;
+        boxes.push(b);
+        vis = true; x = bx; y = by;
+        break;
+      }
+    }
+    if (vis !== s.vis) { p.el.style.visibility = vis ? 'visible' : 'hidden'; s.vis = vis; }
+    if (!vis) return;
+    if (Math.abs(x - s.x) > 0.05 || Math.abs(y - s.y) > 0.05) {
+      p.el.style.transform = `translate(${x.toFixed(1)}px,${y.toFixed(1)}px)`;
+      s.x = x; s.y = y;
+    }
+    if (Math.abs(p.a - s.a) > 0.01) { p.el.style.opacity = p.a.toFixed(2); s.a = p.a; }
+  };
+  if (selected) place(selected);
+  for (const p of ORDER) if (p !== selected) place(p);
+
+  // outline of the selected feature: a circle of its size on the sphere, cut at the limb
+  let d = '';
+  if (selected && selected.size && selected.kind[2] === 'across') {
+    const p = selected, r = p.size / 2 / MOON_KM, cr = Math.cos(r), sr = Math.sin(r);
+    let pen = false;
+    for (let i = 0; i <= 96; i++) {
+      const th = i / 96 * 2 * Math.PI, c = Math.cos(th) * sr, s = Math.sin(th) * sr;
+      const q = [0, 1, 2].map(j => p.pos[j] * cr + c * p.east[j] + s * p.north[j]);
+      if (v3.dot(q, camDir) > 1 / D) {
+        const [x, y] = project(q);
+        d += `${pen ? 'L' : 'M'}${x.toFixed(1)} ${y.toFixed(1)}`;
+        pen = true;
+      } else pen = false;
+    }
+    lbl.outline.setAttribute('class', p.style === 'area' ? 'area' : '');
+  }
+  lbl.outline.setAttribute('d', d);
+  lbl.outline.style.opacity = fade;
+}
 
 // ---------------------------------------------------------------------------
 // Render loop
@@ -956,6 +1365,7 @@ function frame(now) {
   gl.uniform2f(U.uRes, sceneW, sceneH);
   const fade = Math.min(1, (now - readyAt) / 1500);
   gl.uniform1f(U.uFade, fade * fade * (3 - 2 * fade));
+  if (labelsOn) updateLabels(fade * fade * (3 - 2 * fade));
 
   gl.bindFramebuffer(gl.FRAMEBUFFER, target.fb);
   gl.viewport(0, 0, sceneW, sceneH);
